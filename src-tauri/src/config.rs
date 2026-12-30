@@ -1,14 +1,42 @@
 use anyhow::Result;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use std::path::{Path, PathBuf};
+
+/// Accepts either stringified i64 (new format) or JSON number (legacy v0.1.1 config)
+fn deserialize_opt_string_or_i64<'de, D>(deserializer: D) -> std::result::Result<Option<String>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum StrOrNum {
+        Str(String),
+        Num(i64),
+        Float(f64),
+    }
+
+    let opt = Option::<StrOrNum>::deserialize(deserializer)?;
+    Ok(opt.map(|v| match v {
+        StrOrNum::Str(s) => s,
+        StrOrNum::Num(n) => n.to_string(),
+        StrOrNum::Float(f) => (f as i64).to_string(),
+    }))
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SelectedChat {
     pub id: i64,
-    pub access_hash: Option<i64>,
+    #[serde(default, deserialize_with = "deserialize_opt_string_or_i64")]
+    pub access_hash: Option<String>,
     pub kind: String, // "channel" | "group" | "user"
     pub title: String,
     pub username: Option<String>,
+}
+
+impl SelectedChat {
+    pub fn access_hash_i64(&self) -> Option<i64> {
+        self.access_hash.as_deref()?.parse::<i64>().ok()
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -128,7 +128,7 @@ export const SettingsModal: React.FC<Props> = ({
         </div>
       </div>
 
-      <div style={{ padding: 14, display: "flex", flexDirection: "column", gap: 14, maxWidth: 560, width: "100%", margin: "0 auto" }}>
+      <div style={{ padding: "14px 14px 48px", display: "flex", flexDirection: "column", gap: 14, maxWidth: 560, width: "100%", margin: "0 auto" }}>
         {/* Channel & Sync */}
         <div className="panel-card">
           <div style={{ display: "flex", alignItems: "center", gap: 8, fontWeight: 700 }}>
@@ -156,10 +156,10 @@ export const SettingsModal: React.FC<Props> = ({
             ) : (
               <button
                 className="primary-btn"
-                style={{ height: 42 }}
+                style={{ height: 42, fontSize: 13 }}
                 onClick={() => api.startSync(true)}
               >
-                <Play size={16} /> Синхронізувати все
+                <Play size={15} /> Синхронізувати
               </button>
             )}
             <button className="secondary-btn" onClick={onChangeChannel}>

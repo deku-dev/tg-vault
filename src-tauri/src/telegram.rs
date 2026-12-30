@@ -35,7 +35,7 @@ pub struct AuthStatus {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DialogInfo {
     pub id: i64,
-    pub access_hash: Option<i64>,
+    pub access_hash: Option<String>,
     pub kind: String,
     pub title: String,
     pub username: Option<String>,
@@ -373,7 +373,7 @@ impl TelegramManager {
 
             out.push(DialogInfo {
                 id,
-                access_hash: Some(peer_ref.auth.hash()),
+                access_hash: Some(peer_ref.auth.hash().to_string()),
                 kind: kind.to_string(),
                 title,
                 username,
@@ -431,7 +431,7 @@ impl TelegramManager {
 
         let chat = SelectedChat {
             id,
-            access_hash: Some(peer_ref.auth.hash()),
+            access_hash: Some(peer_ref.auth.hash().to_string()),
             kind: kind.to_string(),
             title: peer.name().unwrap_or(cleaned).to_string(),
             username: peer.username().map(str::to_string),
@@ -439,11 +439,19 @@ impl TelegramManager {
         Ok(chat)
     }
 
-    pub async fn select_chat(&self, chat: SelectedChat) -> Result<()> {
+    pub async fn select_chat(&self, mut chat: SelectedChat) -> Result<()> {
         self.stop_sync();
+        // Prefer exact uncorrupted access_hash from Rust session cache if present
+        if let Some(peer_id) = PeerId::from_bot_api_dialog_id(chat.id) {
+            if let Ok(Some(pr)) = self.session.peer_ref(peer_id).await {
+                if pr.auth.hash() != 0 {
+                    chat.access_hash = Some(pr.auth.hash().to_string());
+                }
+            }
+        }
         self.db.upsert_chat(
             chat.id,
-            chat.access_hash,
+            chat.access_hash_i64(),
             &chat.kind,
             &chat.title,
             chat.username.as_deref(),
@@ -527,15 +535,22 @@ impl TelegramManager {
     async fn resolve_peer_ref(&self, client: &Client, chat: &SelectedChat) -> Result<PeerRef> {
         let peer_id = PeerId::from_bot_api_dialog_id(chat.id)
             .ok_or_else(|| anyhow!("Невірний ID чату"))?;
-        if let Some(ah) = chat.access_hash {
-            return Ok(PeerRef {
-                id: peer_id,
-                auth: PeerAuth::from_hash(ah),
-            });
-        }
+        // 1. Always prefer the exact 64-bit access_hash stored directly in Rust session cache
         if let Ok(Some(pr)) = self.session.peer_ref(peer_id).await {
-            return Ok(pr);
+            if pr.auth.hash() != 0 {
+                return Ok(pr);
+            }
         }
+        // 2. Fallback to stringified access_hash from config
+        if let Some(ah) = chat.access_hash_i64() {
+            if ah != 0 {
+                return Ok(PeerRef {
+                    id: peer_id,
+                    auth: PeerAuth::from_hash(ah),
+                });
+            }
+        }
+        // 3. Resolve by username
         if let Some(uname) = chat.username.as_deref() {
             if let Ok(Some(peer)) = client.resolve_username(uname).await {
                 if let Ok(Some(pr)) = peer.to_ref().await {
@@ -543,7 +558,40 @@ impl TelegramManager {
                 }
             }
         }
+        // 4. Refresh dialogs from Telegram to recover exact access_hash
+        if let Ok(Some(pr)) = self.refresh_peer_ref_from_dialogs(client, peer_id).await {
+            return Ok(pr);
+        }
         Ok(peer_id.to_ambient_ref())
+    }
+
+    async fn refresh_peer_ref_from_dialogs(
+        &self,
+        client: &Client,
+        target_id: PeerId,
+    ) -> Result<Option<PeerRef>> {
+        let mut iter = client.iter_dialogs();
+        let mut scanned = 0usize;
+        while let Some(dialog) = iter.next().await.map_err(|e| anyhow!("{e}"))? {
+            let pr = dialog.peer_ref();
+            if pr.id == target_id {
+                // Persist recovered exact access_hash to config
+                let hash_str = pr.auth.hash().to_string();
+                let mut cfg = self.config.write().await;
+                if let Some(ref mut sc) = cfg.selected_chat {
+                    if sc.id == target_id.bot_api_dialog_id().unwrap_or(0) {
+                        sc.access_hash = Some(hash_str);
+                        let _ = cfg.save(&self.data_dir);
+                    }
+                }
+                return Ok(Some(pr));
+            }
+            scanned += 1;
+            if scanned >= 300 {
+                break;
+            }
+        }
+        Ok(None)
     }
 
     async fn run_sync_loop(
@@ -559,12 +607,12 @@ impl TelegramManager {
 
         self.db.upsert_chat(
             chat.id,
-            chat.access_hash,
+            chat.access_hash_i64(),
             &chat.kind,
             &chat.title,
             chat.username.as_deref(),
         )?;
-        let peer_ref = self.resolve_peer_ref(&client, &chat).await?;
+        let mut peer_ref = self.resolve_peer_ref(&client, &chat).await?;
         let mut cursor = self.db.get_sync_cursor(chat.id)?;
         let mut new_in_session = 0u64;
 
@@ -591,7 +639,7 @@ impl TelegramManager {
                 break;
             }
             let batch = self
-                .fetch_history_batch_resilient(&client, peer_ref, offset_id, 100, &app, chat.id, cursor.total_cached, new_in_session, cursor.backfill_done)
+                .fetch_history_batch_resilient(&client, &mut peer_ref, offset_id, 100, &app, chat.id, cursor.total_cached, new_in_session, cursor.backfill_done)
                 .await?;
             if batch.is_empty() {
                 if cursor.max_synced_id.is_none() {
@@ -674,7 +722,7 @@ impl TelegramManager {
                 let batch = self
                     .fetch_history_batch_resilient(
                         &client,
-                        peer_ref,
+                        &mut peer_ref,
                         offset_id,
                         100,
                         &app,
@@ -777,7 +825,7 @@ impl TelegramManager {
     async fn fetch_history_batch_resilient(
         &self,
         client: &Client,
-        peer_ref: PeerRef,
+        peer_ref: &mut PeerRef,
         offset_id: i32,
         limit: i32,
         app: &AppHandle,
@@ -787,9 +835,10 @@ impl TelegramManager {
         backfill_done: bool,
     ) -> Result<Vec<tl::enums::Message>> {
         let mut retries = 0u32;
+        let mut refreshed_peer = false;
         loop {
             let req = tl::functions::messages::GetHistory {
-                peer: peer_ref.into(),
+                peer: (*peer_ref).into(),
                 offset_id,
                 offset_date: 0,
                 add_offset: 0,
@@ -808,6 +857,18 @@ impl TelegramManager {
                         tl::enums::messages::Messages::NotModified(_) => Vec::new(),
                     };
                     return Ok(msgs);
+                }
+                Err(InvocationError::Rpc(err))
+                    if !refreshed_peer
+                        && (err.name == "CHANNEL_INVALID" || err.name == "PEER_ID_INVALID") =>
+                {
+                    refreshed_peer = true;
+                    info!("Refreshing peer access_hash after {}", err.name);
+                    if let Ok(Some(fresh)) = self.refresh_peer_ref_from_dialogs(client, peer_ref.id).await {
+                        *peer_ref = fresh;
+                        continue;
+                    }
+                    return Err(anyhow!("Помилка Telegram API: {err}"));
                 }
                 Err(InvocationError::Rpc(err)) if err.name == "FLOOD_WAIT" => {
                     let wait_secs = err.value.unwrap_or(5) as u64 + 1;

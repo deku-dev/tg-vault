@@ -1,6 +1,6 @@
 export interface SelectedChat {
   id: number;
-  access_hash: number | null;
+  access_hash: string | null;
   kind: string;
   title: string;
   username: string | null;
@@ -31,7 +31,7 @@ export interface AuthStatus {
 
 export interface DialogInfo {
   id: number;
-  access_hash: number | null;
+  access_hash: string | null;
   kind: string;
   title: string;
   username: string | null;

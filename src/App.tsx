@@ -147,6 +147,67 @@ export default function App() {
   const [loadingCards, setLoadingCards] = useState(false);
   const [detailIndex, setDetailIndex] = useState<number | null>(null);
 
+  // Android system Back button / swipe-back support via History API + hash fragments
+  const overlayRef = useRef({
+    detail: false,
+    settings: false,
+    channel: false,
+    hasChat: false,
+  });
+  overlayRef.current = {
+    detail: detailIndex !== null,
+    settings: showSettings,
+    channel: pickingChannel,
+    hasChat: Boolean(config?.selected_chat),
+  };
+
+  const openSettings = useCallback(() => {
+    setShowSettings(true);
+    if (window.location.hash !== "#settings") {
+      window.history.pushState({ overlay: "settings" }, "", "#settings");
+    }
+  }, []);
+
+  const openDetail = useCallback((idx: number) => {
+    setDetailIndex(idx);
+    if (window.location.hash !== "#detail") {
+      window.history.pushState({ overlay: "detail" }, "", "#detail");
+    }
+  }, []);
+
+  const openChannelPicker = useCallback(() => {
+    setPickingChannel(true);
+    if (window.location.hash !== "#channels") {
+      window.history.pushState({ overlay: "channels" }, "", "#channels");
+    }
+  }, []);
+
+  const closeOverlayViaBack = useCallback((fallbackClose: () => void) => {
+    if (window.location.hash) {
+      window.history.back();
+    } else {
+      fallbackClose();
+    }
+  }, []);
+
+  useEffect(() => {
+    const onPopState = () => {
+      const hash = window.location.hash;
+      const cur = overlayRef.current;
+      if (cur.detail && hash !== "#detail") {
+        setDetailIndex(null);
+      }
+      if (cur.settings && hash !== "#settings") {
+        setShowSettings(false);
+      }
+      if (cur.channel && cur.hasChat && hash !== "#channels") {
+        setPickingChannel(false);
+      }
+    };
+    window.addEventListener("popstate", onPopState);
+    return () => window.removeEventListener("popstate", onPopState);
+  }, []);
+
   // Updates & Toast
   const [availableUpdate, setAvailableUpdate] = useState<UpdateInfo | null>(null);
   const [toast, setToast] = useState<string | null>(null);
@@ -346,6 +407,9 @@ export default function App() {
     const updatedCfg = await api.getConfig();
     setConfig(updatedCfg);
     setPickingChannel(false);
+    if (window.location.hash === "#channels") {
+      window.history.replaceState(null, "", window.location.pathname);
+    }
     setSelectedHashtags([]);
     setAspectRatio("");
     setAuthorFilter("");
@@ -409,7 +473,11 @@ export default function App() {
     return (
       <ChannelPicker
         onSelect={handleSelectChannel}
-        onBack={config.selected_chat ? () => setPickingChannel(false) : undefined}
+        onBack={
+          config.selected_chat
+            ? () => closeOverlayViaBack(() => setPickingChannel(false))
+            : undefined
+        }
       />
     );
   }
@@ -421,7 +489,7 @@ export default function App() {
         <div className="topbar-row">
           <button
             className="brand-btn"
-            onClick={() => setPickingChannel(true)}
+            onClick={openChannelPicker}
             title="Змінити канал"
           >
             <Hash size={15} color="#a78bfa" style={{ flexShrink: 0 }} />
@@ -449,7 +517,7 @@ export default function App() {
             </button>
             <button
               className="icon-btn"
-              onClick={() => setShowSettings(true)}
+              onClick={openSettings}
               title="Налаштування"
             >
               <Settings size={17} />
@@ -571,7 +639,7 @@ export default function App() {
           <button
             className="pill-btn"
             style={{ background: "#16a34a" }}
-            onClick={() => setShowSettings(true)}
+            onClick={openSettings}
           >
             Оновити
           </button>
@@ -641,7 +709,7 @@ export default function App() {
             <ArtCard
               key={`${item.chat_id}-${item.msg_id}`}
               item={item}
-              onOpen={() => setDetailIndex(idx)}
+              onOpen={() => openDetail(idx)}
               onToggleFavorite={(e) => {
                 e.stopPropagation();
                 handleToggleFavorite(item);
@@ -661,7 +729,7 @@ export default function App() {
         <CardDetailModal
           items={items}
           index={detailIndex}
-          onClose={() => setDetailIndex(null)}
+          onClose={() => closeOverlayViaBack(() => setDetailIndex(null))}
           onNavigate={(idx) => {
             setDetailIndex(idx);
             if (idx >= items.length - 5 && hasMore && !loadingCards) {
@@ -684,14 +752,17 @@ export default function App() {
           onConfigChange={setConfig}
           onChangeChannel={() => {
             setShowSettings(false);
-            setPickingChannel(true);
+            openChannelPicker();
           }}
           onLogout={async () => {
             await api.logout();
             setShowSettings(false);
+            if (window.location.hash) {
+              window.history.replaceState(null, "", window.location.pathname);
+            }
             setAuth(await api.authStatus());
           }}
-          onClose={() => setShowSettings(false)}
+          onClose={() => closeOverlayViaBack(() => setShowSettings(false))}
           onToast={showToast}
         />
       )}
