@@ -4,6 +4,7 @@ import {
   Ban,
   CloudDownload,
   Database,
+  Eye,
   HardDrive,
   Loader2,
   LogOut,
@@ -11,6 +12,7 @@ import {
   Play,
   Plus,
   RefreshCw,
+  RotateCcw,
   Trash2,
   X,
 } from "lucide-react";
@@ -31,7 +33,10 @@ interface Props {
   auth: AuthStatus;
   sync: SyncProgress;
   catalogTags: TagStat[];
+  viewedCount: number;
   onConfigChange: (cfg: AppConfig) => void;
+  onOpenViewed: () => void;
+  onResetViewed: () => void;
   onChangeChannel: () => void;
   onLogout: () => void;
   onClose: () => void;
@@ -45,7 +50,10 @@ export const SettingsModal: React.FC<Props> = ({
   auth,
   sync,
   catalogTags,
+  viewedCount,
   onConfigChange,
+  onOpenViewed,
+  onResetViewed,
   onChangeChannel,
   onLogout,
   onClose,
@@ -245,6 +253,58 @@ export const SettingsModal: React.FC<Props> = ({
               <Trash2 size={15} /> Скинути індекс цього чату
             </button>
           )}
+        </div>
+
+        {/* Viewed / Seen Messages */}
+        <div className="panel-card">
+          <div style={{ display: "flex", alignItems: "center", gap: 8, fontWeight: 700 }}>
+            <Eye size={17} color="#22d3ee" />
+            <span>Переглянуті картинки</span>
+          </div>
+
+          <div style={{ fontSize: 13, color: "var(--text-muted)" }}>
+            Переглянуто:{" "}
+            <b style={{ color: "var(--text)" }}>{viewedCount.toLocaleString()}</b>
+            {sync.total_cached > 0
+              ? ` із ${sync.total_cached.toLocaleString()}`
+              : ""}
+          </div>
+
+          <div className="settings-toggle-row">
+            <span>Автоматично переносити показані в переглянуті</span>
+            <button
+              className={`chip seen-toggle ${config.auto_mark_viewed ? "active" : ""}`}
+              onClick={() =>
+                savePartial({ auto_mark_viewed: !config.auto_mark_viewed })
+              }
+            >
+              {config.auto_mark_viewed ? "Увімкнено" : "Вимкнено"}
+            </button>
+          </div>
+
+          <div className="settings-toggle-row">
+            <span>Ховати переглянуті в галереї</span>
+            <button
+              className={`chip seen-toggle ${config.hide_viewed ? "active" : ""}`}
+              onClick={() => savePartial({ hide_viewed: !config.hide_viewed })}
+            >
+              {config.hide_viewed ? "Увімкнено" : "Вимкнено"}
+            </button>
+          </div>
+
+          <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8 }}>
+            <button className="secondary-btn" onClick={onOpenViewed}>
+              <Eye size={15} /> Переглянуті
+            </button>
+            <button
+              className="danger-btn"
+              disabled={viewedCount === 0}
+              style={{ opacity: viewedCount === 0 ? 0.5 : 1 }}
+              onClick={onResetViewed}
+            >
+              <RotateCcw size={15} /> Скинути
+            </button>
+          </div>
         </div>
 
         {/* Blocked Tags Blacklist */}

@@ -6,6 +6,8 @@ import {
   Copy,
   Download,
   ExternalLink,
+  Eye,
+  EyeOff,
   Flame,
   Heart,
   Maximize2,
@@ -23,6 +25,7 @@ interface Props {
   onClose: () => void;
   onNavigate: (newIndex: number) => void;
   onToggleFavorite: (item: CardItem) => void;
+  onToggleViewed: (item: CardItem) => void;
   onIncludeTag: (tag: string, kind: string) => void;
   onExcludeTag: (tag: string, kind: string) => void;
   onBlockTag: (tag: string) => void;
@@ -37,6 +40,7 @@ export const CardDetailModal: React.FC<Props> = ({
   onClose,
   onNavigate,
   onToggleFavorite,
+  onToggleViewed,
   onIncludeTag,
   onExcludeTag,
   onBlockTag,
@@ -246,25 +250,36 @@ export const CardDetailModal: React.FC<Props> = ({
             gap: 8,
           }}
         >
-          {item.author ? (
+          <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+            {item.author ? (
+              <button
+                className="filter-pill author-pill"
+                onClick={() => {
+                  onFilterAuthor(item.author!);
+                  onClose();
+                }}
+              >
+                <Palette size={13} />
+                <span>{item.author}</span>
+                {item.author_tag && (
+                  <span style={{ opacity: 0.72 }}>#{item.author_tag}</span>
+                )}
+              </button>
+            ) : (
+              <span style={{ fontSize: 12, color: "var(--text-dim)" }}>
+                Пост #{item.msg_id}
+              </span>
+            )}
             <button
-              className="filter-pill author-pill"
-              onClick={() => {
-                onFilterAuthor(item.author!);
-                onClose();
-              }}
+              className={`chip seen-toggle ${item.is_viewed ? "active" : ""}`}
+              style={{ height: 28, fontSize: 11.5 }}
+              onClick={() => onToggleViewed(item)}
+              title="Позначити як переглянуте / нове"
             >
-              <Palette size={13} />
-              <span>{item.author}</span>
-              {item.author_tag && (
-                <span style={{ opacity: 0.72 }}>#{item.author_tag}</span>
-              )}
+              {item.is_viewed ? <Eye size={13} /> : <EyeOff size={13} />}
+              <span>{item.is_viewed ? "Переглянуто" : "Нове"}</span>
             </button>
-          ) : (
-            <span style={{ fontSize: 12, color: "var(--text-dim)" }}>
-              Пост #{item.msg_id}
-            </span>
-          )}
+          </div>
 
           <div
             style={{

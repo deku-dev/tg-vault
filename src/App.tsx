@@ -3,6 +3,8 @@ import {
   Ban,
   CloudDownload,
   Compass,
+  Eye,
+  EyeOff,
   Flame,
   Grid2x2,
   Grid3x3,
@@ -13,6 +15,7 @@ import {
   Minus,
   Pause,
   RefreshCw,
+  RotateCcw,
   Rows2,
   Search,
   Settings,
@@ -94,30 +97,80 @@ const ArtCard: React.FC<{
   item: CardItem;
   gridCols: GridCols;
   priority?: boolean;
+  showViewedBadge: boolean;
+  autoMarkViewed: boolean;
+  onSeen: (msgId: number) => void;
   onOpen: () => void;
   onToggleFavorite: (e: React.MouseEvent) => void;
-}> = React.memo(({ item, gridCols, priority = false, onOpen, onToggleFavorite }) => {
-  const [loaded, setLoaded] = useState(false);
-  const [retryCount, setRetryCount] = useState(0);
-  const retryTimerRef = useRef<number | null>(null);
+}> = React.memo(
+  ({
+    item,
+    gridCols,
+    priority = false,
+    showViewedBadge,
+    autoMarkViewed,
+    onSeen,
+    onOpen,
+    onToggleFavorite,
+  }) => {
+    const [loaded, setLoaded] = useState(false);
+    const [retryCount, setRetryCount] = useState(0);
+    const retryTimerRef = useRef<number | null>(null);
+    const cardRef = useRef<HTMLDivElement | null>(null);
 
-  useEffect(() => {
-    return () => {
-      if (retryTimerRef.current !== null) {
-        window.clearTimeout(retryTimerRef.current);
-      }
-    };
-  }, []);
+    useEffect(() => {
+      return () => {
+        if (retryTimerRef.current !== null) {
+          window.clearTimeout(retryTimerRef.current);
+        }
+      };
+    }, []);
 
-  const visibleTags = item.hashtags
-    .filter((h) => h !== item.aspect_ratio)
-    .slice(0, gridCols === 1 ? 4 : 2);
-  const aspectStyle = computeAspectRatio(item, gridCols);
-  const baseThumbUrl = cardImageUrl(item.chat_id, item.msg_id, "thumb");
-  const thumbSrc = retryCount > 0 ? `${baseThumbUrl}?r=${retryCount}` : baseThumbUrl;
+    // Automatically mark as viewed after remaining >= 65% visible for 900ms
+    useEffect(() => {
+      if (!autoMarkViewed || item.is_viewed) return;
+      const el = cardRef.current;
+      if (!el || typeof IntersectionObserver === "undefined") return;
+      let timer: number | null = null;
+      const obs = new IntersectionObserver(
+        (entries) => {
+          const entry = entries[0];
+          if (entry && entry.isIntersecting && entry.intersectionRatio >= 0.65) {
+            if (timer === null) {
+              timer = window.setTimeout(() => {
+                onSeen(item.msg_id);
+                timer = null;
+              }, 900);
+            }
+          } else if (timer !== null) {
+            window.clearTimeout(timer);
+            timer = null;
+          }
+        },
+        { threshold: [0.65] }
+      );
+      obs.observe(el);
+      return () => {
+        obs.disconnect();
+        if (timer !== null) window.clearTimeout(timer);
+      };
+    }, [autoMarkViewed, item.is_viewed, item.msg_id, onSeen]);
 
-  return (
-    <div className="art-card" onClick={onOpen} role="button" tabIndex={0}>
+    const visibleTags = item.hashtags
+      .filter((h) => h !== item.aspect_ratio)
+      .slice(0, gridCols === 1 ? 4 : 2);
+    const aspectStyle = computeAspectRatio(item, gridCols);
+    const baseThumbUrl = cardImageUrl(item.chat_id, item.msg_id, "thumb");
+    const thumbSrc = retryCount > 0 ? `${baseThumbUrl}?r=${retryCount}` : baseThumbUrl;
+
+    return (
+      <div
+        ref={cardRef}
+        className="art-card"
+        onClick={onOpen}
+        role="button"
+        tabIndex={0}
+      >
       <div
         className={`art-media-box ${loaded || item.stripped_preview_b64 ? "is-loaded" : ""}`}
         style={{ aspectRatio: aspectStyle }}
@@ -152,11 +205,16 @@ const ArtCard: React.FC<{
         />
 
         <div className="card-badges-top">
-          {gridCols !== 3 && item.aspect_ratio ? (
-            <span className="ratio-badge">{item.aspect_ratio}</span>
-          ) : (
-            <span />
-          )}
+          <div style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
+            {gridCols !== 3 && item.aspect_ratio ? (
+              <span className="ratio-badge">{item.aspect_ratio}</span>
+            ) : null}
+            {showViewedBadge && item.is_viewed && (
+              <span className="card-viewed-dot" title="Переглянуто">
+                <Eye size={11} />
+              </span>
+            )}
+          </div>
           <button
             className={`card-fav-btn ${item.is_favorite ? "is-fav" : ""}`}
             onClick={onToggleFavorite}
@@ -243,6 +301,9 @@ export default function App() {
   const [aspectRatio, setAspectRatio] = useState<string>("");
   const [authorFilter, setAuthorFilter] = useState<string>("");
   const [favoritesOnly, setFavoritesOnly] = useState(false);
+  const [seenMode, setSeenMode] = useState<"all" | "unseen" | "seen">("all");
+  const [viewedCount, setViewedCount] = useState(0);
+  const [sessionNewlyViewed, setSessionNewlyViewed] = useState(0);
   const [sort, setSort] = useState<"newest" | "oldest" | "popular" | "random">("newest");
   const [showExtraFilters, setShowExtraFilters] = useState(false);
 
@@ -301,12 +362,72 @@ export default function App() {
     }
   }, []);
 
-  const openDetail = useCallback((idx: number) => {
-    setDetailIndex(idx);
-    if (window.location.hash !== "#detail") {
-      window.history.pushState({ overlay: "detail" }, "", "#detail");
+  const flushPendingSeen = useCallback(async (cid?: number | null) => {
+    if (flushTimerRef.current !== null) {
+      window.clearTimeout(flushTimerRef.current);
+      flushTimerRef.current = null;
+    }
+    const targetChat = cid ?? activeChatIdRef.current;
+    if (!targetChat || pendingSeenRef.current.size === 0) return;
+    const ids = Array.from(pendingSeenRef.current);
+    pendingSeenRef.current.clear();
+    try {
+      const added = await api.markMessagesViewed(targetChat, ids);
+      if (added > 0) {
+        setViewedCount((c) => c + added);
+        setSessionNewlyViewed((n) => n + added);
+      }
+      const idSet = new Set(ids);
+      setItems((prev) =>
+        prev.map((it) => (idSet.has(it.msg_id) ? { ...it, is_viewed: true } : it))
+      );
+    } catch {
+      // ignore transient DB errors
     }
   }, []);
+
+  const queueViewed = useCallback(
+    (msgId: number) => {
+      if (!config?.auto_mark_viewed || !activeChatIdRef.current) return;
+      if (markedInSessionRef.current.has(msgId)) return;
+      markedInSessionRef.current.add(msgId);
+      pendingSeenRef.current.add(msgId);
+      if (flushTimerRef.current === null) {
+        flushTimerRef.current = window.setTimeout(() => {
+          flushPendingSeen();
+        }, 1400);
+      }
+    },
+    [config?.auto_mark_viewed, flushPendingSeen]
+  );
+
+  // Flush viewed IDs whenever app goes to background
+  useEffect(() => {
+    const onVis = () => {
+      if (document.visibilityState === "hidden") {
+        flushPendingSeen();
+      }
+    };
+    document.addEventListener("visibilitychange", onVis);
+    return () => {
+      document.removeEventListener("visibilitychange", onVis);
+      flushPendingSeen();
+    };
+  }, [flushPendingSeen]);
+
+  const openDetail = useCallback(
+    (idx: number) => {
+      setDetailIndex(idx);
+      const target = items[idx];
+      if (target && !target.is_viewed) {
+        queueViewed(target.msg_id);
+      }
+      if (window.location.hash !== "#detail") {
+        window.history.pushState({ overlay: "detail" }, "", "#detail");
+      }
+    },
+    [items, queueViewed]
+  );
 
   const openChannelPicker = useCallback(() => {
     setShowSettings(false);
@@ -362,6 +483,11 @@ export default function App() {
   const searchReqRef = useRef(0);
   const acReqRef = useRef(0);
   const paintedChatRef = useRef<number | null>(null);
+  const sessionQueryTsRef = useRef<number | undefined>(undefined);
+  const pendingSeenRef = useRef<Set<number>>(new Set());
+  const markedInSessionRef = useRef<Set<number>>(new Set());
+  const flushTimerRef = useRef<number | null>(null);
+  const activeChatIdRef = useRef<number | null>(null);
 
   const showToast = useCallback((msg: string) => {
     setToast(msg);
@@ -395,6 +521,7 @@ export default function App() {
           api.authStatus(true),
         ]);
         setConfig(cfg);
+        setSeenMode(cfg.hide_viewed ? "unseen" : "all");
         setAuth(localAuth);
         setBooting(false);
 
@@ -437,6 +564,7 @@ export default function App() {
   }, []);
 
   const chatId = config?.selected_chat?.id ?? null;
+  activeChatIdRef.current = chatId;
 
   const refreshCatalog = useCallback((cid: number) => {
     lastCatalogRefreshRef.current = Date.now();
@@ -449,10 +577,16 @@ export default function App() {
   // Defer 3,500-tag catalog preload by 850ms so cold startup dedicates 100% flash I/O to first cards!
   useEffect(() => {
     if (!chatId) return;
+    const tViewed = window.setTimeout(() => {
+      api.getViewedCount(chatId).then(setViewedCount).catch(() => {});
+    }, 400);
     const t = window.setTimeout(() => {
       refreshCatalog(chatId);
     }, 850);
-    return () => window.clearTimeout(t);
+    return () => {
+      window.clearTimeout(tViewed);
+      window.clearTimeout(t);
+    };
   }, [chatId, refreshCatalog]);
 
   const tagKindsMap = useMemo(() => {
@@ -574,6 +708,10 @@ export default function App() {
       if (!chatId) return;
       const reqId = ++searchReqRef.current;
       const nextOffset = reset ? 0 : offsetRef.current;
+      const effectiveSeenMode: "all" | "unseen" | "seen" = favoritesOnly
+        ? "all"
+        : seenMode;
+
       const isFirstBootPaint =
         reset &&
         paintedChatRef.current !== chatId &&
@@ -582,7 +720,13 @@ export default function App() {
         excludeTags.length === 0 &&
         !aspectRatio &&
         !authorFilter &&
-        !favoritesOnly;
+        !favoritesOnly &&
+        effectiveSeenMode === "all";
+
+      if (reset) {
+        await flushPendingSeen(chatId);
+        setSessionNewlyViewed(0);
+      }
 
       setLoadingCards(true);
       try {
@@ -594,6 +738,11 @@ export default function App() {
           aspect_ratio: aspectRatio || undefined,
           author: authorFilter || undefined,
           favorites_only: favoritesOnly || undefined,
+          seen_mode: effectiveSeenMode,
+          seen_before:
+            !reset && effectiveSeenMode === "unseen"
+              ? sessionQueryTsRef.current
+              : undefined,
           sort,
           limit: gridCols === 3 ? 36 : 24,
           offset: nextOffset,
@@ -602,6 +751,7 @@ export default function App() {
         if (reqId !== searchReqRef.current) return;
         if (reset) {
           paintedChatRef.current = chatId;
+          sessionQueryTsRef.current = res.query_ts;
           setItems(res.items);
           if (!isFirstBootPaint) {
             setTotal(res.total);
@@ -640,8 +790,10 @@ export default function App() {
       aspectRatio,
       authorFilter,
       favoritesOnly,
+      seenMode,
       sort,
       gridCols,
+      flushPendingSeen,
     ]
   );
 
@@ -766,9 +918,80 @@ export default function App() {
       window.history.replaceState(null, "", window.location.pathname);
     }
     resetAllFilters();
+    markedInSessionRef.current.clear();
+    pendingSeenRef.current.clear();
+    setSessionNewlyViewed(0);
+    setViewedCount(0);
     setCatalogTags([]);
     api.startSync(true).catch(() => {});
     showToast(`Підключено: ${chat.title}`);
+  };
+
+  const handleToggleHideViewed = async () => {
+    const nextUnseen = seenMode !== "unseen";
+    setFavoritesOnly(false);
+    setSeenMode(nextUnseen ? "unseen" : "all");
+    if (config) {
+      try {
+        const saved = await api.updateConfig({
+          ...config,
+          hide_viewed: nextUnseen,
+        });
+        setConfig(saved);
+      } catch {
+        // ignore
+      }
+    }
+  };
+
+  const handleResetViewed = async () => {
+    if (!chatId) return;
+    pendingSeenRef.current.clear();
+    markedInSessionRef.current.clear();
+    if (flushTimerRef.current !== null) {
+      window.clearTimeout(flushTimerRef.current);
+      flushTimerRef.current = null;
+    }
+    try {
+      const removed = await api.resetViewedMessages(chatId);
+      setViewedCount(0);
+      setSessionNewlyViewed(0);
+      setItems((prev) => prev.map((it) => ({ ...it, is_viewed: false })));
+      if (seenMode === "seen") {
+        setSeenMode("all");
+      } else {
+        fetchCards(true);
+      }
+      showToast(`Скинуто переглянутих: ${removed.toLocaleString()}`);
+    } catch (err) {
+      showToast(String(err));
+    }
+  };
+
+  const handleToggleViewed = async (item: CardItem) => {
+    try {
+      const next = await api.setMessageViewed(
+        item.chat_id,
+        item.msg_id,
+        !item.is_viewed
+      );
+      if (next) {
+        markedInSessionRef.current.add(item.msg_id);
+        setViewedCount((c) => c + 1);
+      } else {
+        markedInSessionRef.current.delete(item.msg_id);
+        pendingSeenRef.current.delete(item.msg_id);
+        setViewedCount((c) => Math.max(0, c - 1));
+      }
+      setItems((prev) =>
+        prev.map((it) =>
+          it.msg_id === item.msg_id ? { ...it, is_viewed: next } : it
+        )
+      );
+      showToast(next ? "Позначено як переглянуте" : "Повернуто в нові");
+    } catch (err) {
+      showToast(String(err));
+    }
   };
 
   const handleToggleFavorite = async (item: CardItem) => {
@@ -1100,6 +1323,27 @@ export default function App() {
         )}
 
         <div className="chips-strip">
+          <button
+            className={`chip seen-toggle ${seenMode === "unseen" && !favoritesOnly ? "active" : ""}`}
+            onClick={handleToggleHideViewed}
+            title="Показувати лише непереглянуті картинки"
+          >
+            <EyeOff size={12} />
+            Без переглянутих
+          </button>
+          {(viewedCount > 0 || seenMode === "seen") && (
+            <button
+              className={`chip seen-toggle ${seenMode === "seen" && !favoritesOnly ? "active" : ""}`}
+              onClick={() => {
+                setFavoritesOnly(false);
+                setSeenMode((m) => (m === "seen" ? "all" : "seen"));
+              }}
+              title="Показати лише переглянуті"
+            >
+              <Eye size={12} />
+              Переглянуті ({viewedCount.toLocaleString()})
+            </button>
+          )}
           {config.blocklist_enabled && config.blocked_tags?.length > 0 && (
             <button
               className="chip blocked-chip"
@@ -1162,15 +1406,45 @@ export default function App() {
 
       {/* Results Meta */}
       <div className="results-meta">
-        <span>
-          {favoritesOnly ? "Обране: " : "Знайдено: "}
-          <b style={{ color: "var(--text)" }}>
-            {(total > 0 ? total : sync.total_cached).toLocaleString()}
-            {totalCapped ? "+" : ""}
-          </b>
-          {sync.total_cached > 0 && total > 0 && !totalCapped && total !== sync.total_cached
-            ? ` із ${sync.total_cached.toLocaleString()}`
-            : ""}
+        <span style={{ display: "inline-flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+          <span>
+            {favoritesOnly
+              ? "Обране: "
+              : seenMode === "seen"
+              ? "Переглянуті: "
+              : seenMode === "unseen"
+              ? "Нові: "
+              : "Знайдено: "}
+            <b style={{ color: "var(--text)" }}>
+              {(total > 0 ? total : seenMode === "all" ? sync.total_cached : 0).toLocaleString()}
+              {totalCapped ? "+" : ""}
+            </b>
+            {sync.total_cached > 0 && total > 0 && !totalCapped && seenMode === "all" && total !== sync.total_cached
+              ? ` із ${sync.total_cached.toLocaleString()}`
+              : ""}
+          </span>
+          {!favoritesOnly && seenMode === "unseen" && sessionNewlyViewed > 0 && (
+            <button
+              className="meta-action-pill"
+              onClick={() => fetchCards(true)}
+            >
+              Прибрати переглянуті (+{sessionNewlyViewed})
+            </button>
+          )}
+          {!favoritesOnly && seenMode === "seen" && viewedCount > 0 && (
+            <button
+              className="meta-action-pill"
+              style={{
+                background: "rgba(239,68,68,0.14)",
+                borderColor: "rgba(239,68,68,0.42)",
+                color: "#fca5a5",
+              }}
+              onClick={handleResetViewed}
+            >
+              <RotateCcw size={11} />
+              Скинути переглянуті
+            </button>
+          )}
         </span>
         {catalogTags.length > 0 && (
           <button
@@ -1191,8 +1465,30 @@ export default function App() {
               ? "Повідомлень ще немає в кеші. Натисніть синхронізацію!"
               : favoritesOnly
               ? "В обраному поки немає артів. Тисніть ❤️ на картках!"
+              : seenMode === "unseen" && viewedCount > 0
+              ? "Усі картинки за цим запитом уже переглянуто!"
+              : seenMode === "seen"
+              ? "Переглянутих картинок ще немає."
               : "Нічого не знайдено за цими фільтрами."}
           </div>
+          {seenMode === "unseen" && viewedCount > 0 && !favoritesOnly && (
+            <div style={{ display: "flex", gap: 8, flexWrap: "wrap", justifyContent: "center" }}>
+              <button
+                className="primary-btn"
+                style={{ width: "auto", padding: "0 18px", height: 42 }}
+                onClick={handleResetViewed}
+              >
+                <RotateCcw size={15} /> Скинути переглянуті
+              </button>
+              <button
+                className="secondary-btn"
+                style={{ width: "auto", padding: "0 18px" }}
+                onClick={handleToggleHideViewed}
+              >
+                Показати всі
+              </button>
+            </div>
+          )}
           {sync.total_cached === 0 && !sync.running && (
             <button
               className="primary-btn"
@@ -1220,6 +1516,9 @@ export default function App() {
               item={item}
               gridCols={gridCols}
               priority={idx < 8}
+              showViewedBadge={seenMode === "all" && !favoritesOnly}
+              autoMarkViewed={Boolean(config.auto_mark_viewed) && !favoritesOnly}
+              onSeen={queueViewed}
               onOpen={() => openDetail(idx)}
               onToggleFavorite={(e) => {
                 e.stopPropagation();
@@ -1339,11 +1638,14 @@ export default function App() {
           onClose={() => closeOverlayViaBack(() => setDetailIndex(null))}
           onNavigate={(idx) => {
             setDetailIndex(idx);
+            const target = items[idx];
+            if (target && !target.is_viewed) queueViewed(target.msg_id);
             if (idx >= items.length - 5 && hasMore && !loadingCards) {
               fetchCards(false);
             }
           }}
           onToggleFavorite={handleToggleFavorite}
+          onToggleViewed={handleToggleViewed}
           onIncludeTag={addIncludeTag}
           onExcludeTag={addExcludeTag}
           onBlockTag={handleBlockTag}
@@ -1361,6 +1663,8 @@ export default function App() {
           onClose={() => closeOverlayViaBack(() => setFullscreenOpen(false))}
           onNavigate={(idx) => {
             setDetailIndex(idx);
+            const target = items[idx];
+            if (target && !target.is_viewed) queueViewed(target.msg_id);
             if (idx >= items.length - 5 && hasMore && !loadingCards) {
               fetchCards(false);
             }
@@ -1377,7 +1681,19 @@ export default function App() {
           auth={auth}
           sync={sync}
           catalogTags={catalogTags}
-          onConfigChange={setConfig}
+          viewedCount={viewedCount}
+          onConfigChange={(nextCfg) => {
+            setConfig(nextCfg);
+            if (nextCfg.hide_viewed !== config.hide_viewed) {
+              setSeenMode(nextCfg.hide_viewed ? "unseen" : "all");
+            }
+          }}
+          onOpenViewed={() => {
+            setFavoritesOnly(false);
+            setSeenMode("seen");
+            closeOverlayViaBack(() => setShowSettings(false));
+          }}
+          onResetViewed={handleResetViewed}
           onChangeChannel={() => {
             setShowSettings(false);
             openChannelPicker();

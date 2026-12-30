@@ -58,6 +58,14 @@ export const api = {
     invoke<TagStat[]>("get_top_tags", { chatId, kind, prefix, limit }),
   toggleFavorite: (chatId: number, msgId: number) =>
     invoke<boolean>("toggle_favorite", { chatId, msgId }),
+  markMessagesViewed: (chatId: number, msgIds: number[]) =>
+    invoke<number>("mark_messages_viewed", { chatId, msgIds }),
+  setMessageViewed: (chatId: number, msgId: number, viewed: boolean) =>
+    invoke<boolean>("set_message_viewed", { chatId, msgId, viewed }),
+  resetViewedMessages: (chatId: number) =>
+    invoke<number>("reset_viewed_messages", { chatId }),
+  getViewedCount: (chatId: number) =>
+    invoke<number>("get_viewed_count", { chatId }),
 
   getCacheStats: () => invoke<CacheStats>("get_cache_stats"),
   clearImageCache: () => invoke<void>("clear_image_cache"),

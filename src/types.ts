@@ -17,6 +17,8 @@ export interface AppConfig {
   update_repo: string;
   blocked_tags: string[];
   blocklist_enabled: boolean;
+  auto_mark_viewed: boolean;
+  hide_viewed: boolean;
 }
 
 export interface AuthStatus {
@@ -64,6 +66,7 @@ export interface CardItem {
   reactions_count: number;
   replies_count: number;
   is_favorite: boolean;
+  is_viewed: boolean;
   has_photo: boolean;
   photo_width: number | null;
   photo_height: number | null;
@@ -82,6 +85,8 @@ export interface SearchQuery {
   aspect_ratio?: string;
   author?: string;
   favorites_only?: boolean;
+  seen_mode?: "all" | "unseen" | "seen";
+  seen_before?: number;
   sort?: "newest" | "oldest" | "popular" | "random";
   limit?: number;
   offset?: number;
@@ -93,6 +98,7 @@ export interface SearchResponse {
   total: number;
   total_capped: boolean;
   has_more: boolean;
+  query_ts: number;
 }
 
 export interface TagStat {

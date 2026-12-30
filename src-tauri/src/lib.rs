@@ -360,6 +360,54 @@ async fn toggle_favorite(
 }
 
 #[tauri::command]
+async fn mark_messages_viewed(
+    state: State<'_, AppState>,
+    chat_id: i64,
+    msg_ids: Vec<i32>,
+) -> Result<usize, String> {
+    let db = Arc::clone(&state.db);
+    tokio::task::spawn_blocking(move || db.mark_messages_viewed(chat_id, &msg_ids))
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn set_message_viewed(
+    state: State<'_, AppState>,
+    chat_id: i64,
+    msg_id: i32,
+    viewed: bool,
+) -> Result<bool, String> {
+    let db = Arc::clone(&state.db);
+    tokio::task::spawn_blocking(move || db.set_message_viewed(chat_id, msg_id, viewed))
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn reset_viewed_messages(
+    state: State<'_, AppState>,
+    chat_id: i64,
+) -> Result<usize, String> {
+    let db = Arc::clone(&state.db);
+    tokio::task::spawn_blocking(move || db.reset_viewed_messages(chat_id))
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn get_viewed_count(state: State<'_, AppState>, chat_id: i64) -> Result<i64, String> {
+    let db = Arc::clone(&state.db);
+    tokio::task::spawn_blocking(move || db.get_viewed_count(chat_id))
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 async fn get_cache_stats(state: State<'_, AppState>) -> Result<CacheStats, String> {
     let limit = state.config.read().await.cache_limit_mb;
     Ok(state.cache.stats(limit))
@@ -663,6 +711,10 @@ pub fn run() {
             unblock_tag,
             get_top_tags,
             toggle_favorite,
+            mark_messages_viewed,
+            set_message_viewed,
+            reset_viewed_messages,
+            get_viewed_count,
             get_cache_stats,
             clear_image_cache,
             clear_chat_index,

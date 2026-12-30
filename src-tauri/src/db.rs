@@ -66,6 +66,7 @@ pub struct CardItem {
     pub reactions_count: i32,
     pub replies_count: i32,
     pub is_favorite: bool,
+    pub is_viewed: bool,
     pub has_photo: bool,
     pub photo_width: Option<i32>,
     pub photo_height: Option<i32>,
@@ -85,6 +86,8 @@ pub struct SearchQuery {
     pub aspect_ratio: Option<String>,
     pub author: Option<String>,
     pub favorites_only: Option<bool>,
+    pub seen_mode: Option<String>,   // "all" | "unseen" | "seen"
+    pub seen_before: Option<i64>,    // ms timestamp cutoff so infinite scroll never skips unseen items
     pub sort: Option<String>, // "newest" | "oldest" | "popular" | "random"
     pub limit: Option<i64>,
     pub offset: Option<i64>,
@@ -97,6 +100,7 @@ pub struct SearchResponse {
     pub total: i64,
     pub total_capped: bool,
     pub has_more: bool,
+    pub query_ts: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -282,6 +286,13 @@ impl Database {
             );
 
             CREATE INDEX IF NOT EXISTS idx_cache_lru ON cache_files(last_accessed ASC);
+
+            CREATE TABLE IF NOT EXISTS viewed_messages (
+                chat_id INTEGER NOT NULL,
+                msg_id INTEGER NOT NULL,
+                viewed_at INTEGER NOT NULL,
+                PRIMARY KEY (chat_id, msg_id)
+            ) WITHOUT ROWID;
             ",
         )?;
 
@@ -802,6 +813,64 @@ impl Database {
         Ok(fav != 0)
     }
 
+    /// Marks a batch of shown message IDs as viewed in a single fast transaction.
+    /// Returns how many new messages were marked viewed.
+    pub fn mark_messages_viewed(&self, chat_id: i64, msg_ids: &[i32]) -> Result<usize> {
+        if msg_ids.is_empty() {
+            return Ok(0);
+        }
+        let mut conn = self.write_conn.lock().unwrap();
+        let now_ms = unix_now_ms();
+        let tx = conn.transaction()?;
+        let mut inserted = 0usize;
+        {
+            let mut stmt = tx.prepare_cached(
+                "INSERT OR IGNORE INTO viewed_messages (chat_id, msg_id, viewed_at) VALUES (?1, ?2, ?3)",
+            )?;
+            for &mid in msg_ids {
+                inserted += stmt.execute(params![chat_id, mid, now_ms])?;
+            }
+        }
+        tx.commit()?;
+        Ok(inserted)
+    }
+
+    pub fn set_message_viewed(&self, chat_id: i64, msg_id: i32, viewed: bool) -> Result<bool> {
+        let conn = self.write_conn.lock().unwrap();
+        if viewed {
+            conn.execute(
+                "INSERT OR REPLACE INTO viewed_messages (chat_id, msg_id, viewed_at) VALUES (?1, ?2, ?3)",
+                params![chat_id, msg_id, unix_now_ms()],
+            )?;
+            Ok(true)
+        } else {
+            conn.execute(
+                "DELETE FROM viewed_messages WHERE chat_id = ?1 AND msg_id = ?2",
+                params![chat_id, msg_id],
+            )?;
+            Ok(false)
+        }
+    }
+
+    pub fn reset_viewed_messages(&self, chat_id: i64) -> Result<usize> {
+        let conn = self.write_conn.lock().unwrap();
+        let removed = conn.execute(
+            "DELETE FROM viewed_messages WHERE chat_id = ?1",
+            params![chat_id],
+        )?;
+        Ok(removed)
+    }
+
+    pub fn get_viewed_count(&self, chat_id: i64) -> Result<i64> {
+        let conn = self.read_conn();
+        let cnt: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM viewed_messages WHERE chat_id = ?1",
+            params![chat_id],
+            |r| r.get(0),
+        )?;
+        Ok(cnt)
+    }
+
     pub fn search_messages(&self, req: &SearchQuery) -> Result<SearchResponse> {
         let limit = req.limit.unwrap_or(40).clamp(1, 100);
         let offset = req.offset.unwrap_or(0).max(0);
@@ -970,6 +1039,31 @@ impl Database {
             where_clauses.push("m.is_favorite = 1".to_string());
         }
 
+        let query_ts = unix_now_ms();
+        match req.seen_mode.as_deref() {
+            Some("unseen") => {
+                if let Some(cutoff) = req.seen_before {
+                    where_clauses.push(
+                        "NOT EXISTS (SELECT 1 FROM viewed_messages vm WHERE vm.chat_id = m.chat_id AND vm.msg_id = m.msg_id AND vm.viewed_at <= ?)"
+                            .to_string(),
+                    );
+                    bind_values.push(cutoff.into());
+                } else {
+                    where_clauses.push(
+                        "NOT EXISTS (SELECT 1 FROM viewed_messages vm WHERE vm.chat_id = m.chat_id AND vm.msg_id = m.msg_id)"
+                            .to_string(),
+                    );
+                }
+            }
+            Some("seen") => {
+                where_clauses.push(
+                    "EXISTS (SELECT 1 FROM viewed_messages vm WHERE vm.chat_id = m.chat_id AND vm.msg_id = m.msg_id)"
+                        .to_string(),
+                );
+            }
+            _ => {}
+        }
+
         let is_unfiltered = where_clauses.len() == 1;
         let where_sql = where_clauses.join(" AND ");
 
@@ -1049,6 +1143,7 @@ impl Database {
                     reactions_count: r.get(10)?,
                     replies_count: r.get(11)?,
                     is_favorite: r.get::<_, i32>(12)? != 0,
+                    is_viewed: false,
                     has_photo: r.get::<_, i32>(13)? != 0,
                     photo_width: r.get(14)?,
                     photo_height: r.get(15)?,
@@ -1064,11 +1159,18 @@ impl Database {
             items.truncate(limit as usize);
         }
 
-        // Populate tags for the returned page (at most 100 items -> ~1ms)
+        // Populate tags & viewed flag for the returned page (at most 100 items -> ~1ms)
         let mut tag_stmt = conn.prepare_cached(
             "SELECT kind, tag FROM message_tags WHERE chat_id = ?1 AND msg_id = ?2",
         )?;
+        let mut viewed_stmt = conn.prepare_cached(
+            "SELECT 1 FROM viewed_messages WHERE chat_id = ?1 AND msg_id = ?2",
+        )?;
         for item in &mut items {
+            item.is_viewed = viewed_stmt
+                .query_row(params![item.chat_id, item.msg_id], |_| Ok(()))
+                .optional()?
+                .is_some();
             let rows = tag_stmt.query_map(params![item.chat_id, item.msg_id], |r| {
                 Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
             })?;
@@ -1089,6 +1191,7 @@ impl Database {
             total,
             total_capped,
             has_more,
+            query_ts,
         })
     }
 
@@ -1266,6 +1369,7 @@ impl Database {
         tx.execute("DELETE FROM messages WHERE chat_id = ?1", params![chat_id])?;
         tx.execute("DELETE FROM message_tags WHERE chat_id = ?1", params![chat_id])?;
         tx.execute("DELETE FROM tag_counts WHERE chat_id = ?1", params![chat_id])?;
+        tx.execute("DELETE FROM viewed_messages WHERE chat_id = ?1", params![chat_id])?;
         tx.execute(
             "UPDATE chats SET min_synced_id = NULL, max_synced_id = NULL, backfill_done = 0 WHERE chat_id = ?1",
             params![chat_id],
@@ -1282,6 +1386,13 @@ fn unix_now() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+fn unix_now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
         .unwrap_or(0)
 }
 
@@ -1476,6 +1587,8 @@ mod tests {
                 aspect_ratio: None,
                 author: None,
                 favorites_only: None,
+                seen_mode: None,
+                seen_before: None,
                 sort: Some("popular".into()),
                 limit: Some(20),
                 offset: Some(0),
@@ -1498,6 +1611,8 @@ mod tests {
                 aspect_ratio: None,
                 author: None,
                 favorites_only: None,
+                seen_mode: None,
+                seen_before: None,
                 sort: None,
                 limit: Some(20),
                 offset: Some(0),
@@ -1519,6 +1634,8 @@ mod tests {
                 aspect_ratio: None,
                 author: None,
                 favorites_only: None,
+                seen_mode: None,
+                seen_before: None,
                 sort: None,
                 limit: Some(20),
                 offset: Some(0),
@@ -1540,6 +1657,8 @@ mod tests {
                 aspect_ratio: Some("16x9".into()),
                 author: None,
                 favorites_only: None,
+                seen_mode: None,
+                seen_before: None,
                 sort: None,
                 limit: Some(20),
                 offset: Some(0),
@@ -1548,6 +1667,90 @@ mod tests {
             .unwrap();
         assert_eq!(res2.total, 1);
         assert_eq!(res2.items[0].msg_id, 2);
+
+        // Viewed/seen tracking, seen_before snapshot cutoff, manual toggle & reset
+        let before_mark_ts = unix_now_ms().saturating_sub(1000);
+        assert_eq!(db.get_viewed_count(-100123456).unwrap(), 0);
+        assert_eq!(db.mark_messages_viewed(-100123456, &[1]).unwrap(), 1);
+        assert_eq!(db.mark_messages_viewed(-100123456, &[1]).unwrap(), 0);
+        assert_eq!(db.get_viewed_count(-100123456).unwrap(), 1);
+
+        // Unseen with cutoff before msg 1 was marked still includes msg 1 (prevents scroll skips!)
+        let unseen_snapshot = db
+            .search_messages(&SearchQuery {
+                chat_id: -100123456,
+                query: None,
+                hashtags: None,
+                include_tags: None,
+                exclude_tags: None,
+                blocked_tags: None,
+                aspect_ratio: None,
+                author: None,
+                favorites_only: None,
+                seen_mode: Some("unseen".into()),
+                seen_before: Some(before_mark_ts),
+                sort: None,
+                limit: Some(20),
+                offset: Some(0),
+                skip_count: None,
+            })
+            .unwrap();
+        assert_eq!(unseen_snapshot.total, 2);
+
+        // Unseen without cutoff excludes msg 1
+        let unseen_now = db
+            .search_messages(&SearchQuery {
+                chat_id: -100123456,
+                query: None,
+                hashtags: None,
+                include_tags: None,
+                exclude_tags: None,
+                blocked_tags: None,
+                aspect_ratio: None,
+                author: None,
+                favorites_only: None,
+                seen_mode: Some("unseen".into()),
+                seen_before: None,
+                sort: None,
+                limit: Some(20),
+                offset: Some(0),
+                skip_count: None,
+            })
+            .unwrap();
+        assert_eq!(unseen_now.total, 1);
+        assert_eq!(unseen_now.items[0].msg_id, 2);
+        assert!(!unseen_now.items[0].is_viewed);
+
+        // Seen mode returns only msg 1
+        let seen_only = db
+            .search_messages(&SearchQuery {
+                chat_id: -100123456,
+                query: None,
+                hashtags: None,
+                include_tags: None,
+                exclude_tags: None,
+                blocked_tags: None,
+                aspect_ratio: None,
+                author: None,
+                favorites_only: None,
+                seen_mode: Some("seen".into()),
+                seen_before: None,
+                sort: None,
+                limit: Some(20),
+                offset: Some(0),
+                skip_count: None,
+            })
+            .unwrap();
+        assert_eq!(seen_only.total, 1);
+        assert_eq!(seen_only.items[0].msg_id, 1);
+        assert!(seen_only.items[0].is_viewed);
+
+        // Manual unmark & reset
+        assert!(!db.set_message_viewed(-100123456, 1, false).unwrap());
+        assert_eq!(db.get_viewed_count(-100123456).unwrap(), 0);
+        assert_eq!(db.mark_messages_viewed(-100123456, &[1, 2]).unwrap(), 2);
+        assert_eq!(db.reset_viewed_messages(-100123456).unwrap(), 2);
+        assert_eq!(db.get_viewed_count(-100123456).unwrap(), 0);
 
         // Neighbor lookup & batch file_reference update
         let neighbors = db.get_neighbor_msg_ids(-100123456, 2, 10).unwrap();
