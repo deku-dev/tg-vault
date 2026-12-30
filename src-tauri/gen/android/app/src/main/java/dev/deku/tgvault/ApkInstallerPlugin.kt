@@ -3,12 +3,17 @@ package dev.deku.tgvault
 import android.app.Activity
 import android.content.ContentValues
 import android.content.Intent
+import android.content.pm.ActivityInfo
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
 import android.provider.MediaStore
 import android.provider.Settings
+import android.view.WindowManager
 import androidx.core.content.FileProvider
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
 import app.tauri.annotation.Command
 import app.tauri.annotation.InvokeArg
 import app.tauri.annotation.TauriPlugin
@@ -33,6 +38,16 @@ class SaveImageArgs {
     var path: String = ""
     var filename: String = "image.jpg"
     var mime: String = "image/jpeg"
+}
+
+@InvokeArg
+class ImmersiveArgs {
+    var enabled: Boolean = false
+}
+
+@InvokeArg
+class OrientationArgs {
+    var mode: String = "unspecified"
 }
 
 @TauriPlugin
@@ -145,6 +160,54 @@ class ApkInstallerPlugin(private val activity: Activity) : Plugin(activity) {
             invoke.resolve(ret)
         } catch (e: Exception) {
             invoke.reject("Помилка збереження в галерею: ${e.message}")
+        }
+    }
+
+    @Command
+    fun setImmersiveMode(invoke: Invoke) {
+        try {
+            val args = invoke.parseArgs(ImmersiveArgs::class.java)
+            activity.runOnUiThread {
+                val window = activity.window
+                val controller = WindowCompat.getInsetsController(window, window.decorView)
+                if (args.enabled) {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                        val lp = window.attributes
+                        lp.layoutInDisplayCutoutMode =
+                            WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+                        window.attributes = lp
+                    }
+                    controller.systemBarsBehavior =
+                        WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+                    controller.hide(WindowInsetsCompat.Type.systemBars())
+                } else {
+                    controller.show(WindowInsetsCompat.Type.systemBars())
+                }
+            }
+            val ret = JSObject()
+            ret.put("ok", true)
+            invoke.resolve(ret)
+        } catch (e: Exception) {
+            invoke.reject("Помилка повноекранного режиму: ${e.message}")
+        }
+    }
+
+    @Command
+    fun setScreenOrientation(invoke: Invoke) {
+        try {
+            val args = invoke.parseArgs(OrientationArgs::class.java)
+            activity.runOnUiThread {
+                activity.requestedOrientation = when (args.mode) {
+                    "landscape" -> ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+                    "portrait" -> ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT
+                    else -> ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+                }
+            }
+            val ret = JSObject()
+            ret.put("ok", true)
+            invoke.resolve(ret)
+        } catch (e: Exception) {
+            invoke.reject("Помилка зміни орієнтації: ${e.message}")
         }
     }
 }

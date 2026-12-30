@@ -44,6 +44,16 @@ mod android_installer {
         mime: String,
     }
 
+    #[derive(Serialize)]
+    struct ImmersiveArgs {
+        enabled: bool,
+    }
+
+    #[derive(Serialize)]
+    struct OrientationArgs {
+        mode: String,
+    }
+
     pub fn init<R: Runtime>() -> TauriPlugin<R> {
         Builder::new("apk-installer")
             .setup(|app, api| {
@@ -105,6 +115,36 @@ mod android_installer {
                     mime,
                 },
             )
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn set_immersive_mode<R: Runtime>(
+        app: &tauri::AppHandle<R>,
+        enabled: bool,
+    ) -> Result<(), String> {
+        let state = app.state::<ApkInstallerState<R>>();
+        let handle = state
+            .0
+            .as_ref()
+            .ok_or_else(|| "Android immersive plugin unavailable".to_string())?;
+        handle
+            .run_mobile_plugin::<serde_json::Value>("setImmersiveMode", ImmersiveArgs { enabled })
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn set_screen_orientation<R: Runtime>(
+        app: &tauri::AppHandle<R>,
+        mode: String,
+    ) -> Result<(), String> {
+        let state = app.state::<ApkInstallerState<R>>();
+        let handle = state
+            .0
+            .as_ref()
+            .ok_or_else(|| "Android orientation plugin unavailable".to_string())?;
+        handle
+            .run_mobile_plugin::<serde_json::Value>("setScreenOrientation", OrientationArgs { mode })
             .map(|_| ())
             .map_err(|e| e.to_string())
     }
@@ -385,6 +425,32 @@ async fn save_image_to_gallery(
 }
 
 #[tauri::command]
+async fn set_immersive_mode(app: AppHandle, enabled: bool) -> Result<(), String> {
+    #[cfg(target_os = "android")]
+    {
+        return android_installer::set_immersive_mode(&app, enabled);
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = (app, enabled);
+        Ok(())
+    }
+}
+
+#[tauri::command]
+async fn set_screen_orientation(app: AppHandle, mode: String) -> Result<(), String> {
+    #[cfg(target_os = "android")]
+    {
+        return android_installer::set_screen_orientation(&app, mode);
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = (app, mode);
+        Ok(())
+    }
+}
+
+#[tauri::command]
 async fn open_external_url(app: AppHandle, url: String) -> Result<(), String> {
     #[cfg(target_os = "android")]
     {
@@ -598,6 +664,8 @@ pub fn run() {
             clear_image_cache,
             clear_chat_index,
             save_image_to_gallery,
+            set_immersive_mode,
+            set_screen_orientation,
             open_external_url,
             check_for_updates,
             download_and_install_update,

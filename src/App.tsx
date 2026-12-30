@@ -22,6 +22,7 @@ import {
 import { api, cardImageUrl } from "./api";
 import { CardDetailModal } from "./components/CardDetailModal";
 import { ChannelPicker } from "./components/ChannelPicker";
+import { FullscreenImageViewer } from "./components/FullscreenImageViewer";
 import { LoginScreen } from "./components/LoginScreen";
 import { SettingsModal } from "./components/SettingsModal";
 import {
@@ -231,9 +232,11 @@ export default function App() {
   const [hasMore, setHasMore] = useState(false);
   const [loadingCards, setLoadingCards] = useState(false);
   const [detailIndex, setDetailIndex] = useState<number | null>(null);
+  const [fullscreenOpen, setFullscreenOpen] = useState(false);
 
   // Android system Back button / swipe-back support via History API + hash fragments
   const overlayRef = useRef({
+    fullscreen: false,
     detail: false,
     settings: false,
     tags: false,
@@ -241,12 +244,20 @@ export default function App() {
     hasChat: false,
   });
   overlayRef.current = {
+    fullscreen: fullscreenOpen,
     detail: detailIndex !== null,
     settings: showSettings,
     tags: showTagsExplorer,
     channel: pickingChannel,
     hasChat: Boolean(config?.selected_chat),
   };
+
+  const openFullscreen = useCallback(() => {
+    setFullscreenOpen(true);
+    if (window.location.hash !== "#fullscreen") {
+      window.history.pushState({ overlay: "fullscreen" }, "", "#fullscreen");
+    }
+  }, []);
 
   const openSettings = useCallback(() => {
     setShowTagsExplorer(false);
@@ -292,7 +303,14 @@ export default function App() {
     const onPopState = () => {
       const hash = window.location.hash;
       const cur = overlayRef.current;
-      if (cur.detail && hash !== "#detail") setDetailIndex(null);
+      if (cur.fullscreen && hash !== "#fullscreen") {
+        setFullscreenOpen(false);
+        return;
+      }
+      if (cur.detail && hash !== "#detail" && hash !== "#fullscreen") {
+        setFullscreenOpen(false);
+        setDetailIndex(null);
+      }
       if (cur.settings && hash !== "#settings") setShowSettings(false);
       if (cur.tags && hash !== "#tags") setShowTagsExplorer(false);
       if (cur.channel && cur.hasChat && hash !== "#channels") setPickingChannel(false);
@@ -300,6 +318,12 @@ export default function App() {
     window.addEventListener("popstate", onPopState);
     return () => window.removeEventListener("popstate", onPopState);
   }, []);
+
+  useEffect(() => {
+    if (detailIndex === null && fullscreenOpen) {
+      setFullscreenOpen(false);
+    }
+  }, [detailIndex, fullscreenOpen]);
 
   // Updates & Toast
   const [availableUpdate, setAvailableUpdate] = useState<UpdateInfo | null>(null);
@@ -1257,6 +1281,24 @@ export default function App() {
           onExcludeTag={addExcludeTag}
           onBlockTag={handleBlockTag}
           onFilterAuthor={(a) => setAuthorFilter(a)}
+          onOpenFullscreen={openFullscreen}
+          onToast={showToast}
+        />
+      )}
+
+      {/* Native-Grade Immersive Fullscreen Image Viewer */}
+      {fullscreenOpen && detailIndex !== null && (
+        <FullscreenImageViewer
+          items={items}
+          index={detailIndex}
+          onClose={() => closeOverlayViaBack(() => setFullscreenOpen(false))}
+          onNavigate={(idx) => {
+            setDetailIndex(idx);
+            if (idx >= items.length - 5 && hasMore && !loadingCards) {
+              fetchCards(false);
+            }
+          }}
+          onToggleFavorite={handleToggleFavorite}
           onToast={showToast}
         />
       )}

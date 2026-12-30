@@ -8,12 +8,11 @@ import {
   ExternalLink,
   Flame,
   Heart,
+  Maximize2,
   MessageCircle,
   Minus,
   Palette,
   X,
-  ZoomIn,
-  ZoomOut,
 } from "lucide-react";
 import { api, cardImageUrl, formatDate } from "../api";
 import type { CardItem } from "../types";
@@ -28,6 +27,7 @@ interface Props {
   onExcludeTag: (tag: string, kind: string) => void;
   onBlockTag: (tag: string) => void;
   onFilterAuthor: (author: string) => void;
+  onOpenFullscreen: () => void;
   onToast: (msg: string) => void;
 }
 
@@ -41,17 +41,16 @@ export const CardDetailModal: React.FC<Props> = ({
   onExcludeTag,
   onBlockTag,
   onFilterAuthor,
+  onOpenFullscreen,
   onToast,
 }) => {
   const item = items[index];
   const [fullLoaded, setFullLoaded] = useState(false);
-  const [zoomed, setZoomed] = useState(false);
   const [saving, setSaving] = useState(false);
   const [touchStartX, setTouchStartX] = useState<number | null>(null);
 
   useEffect(() => {
     setFullLoaded(false);
-    setZoomed(false);
   }, [item?.msg_id]);
 
   useEffect(() => {
@@ -117,10 +116,11 @@ export const CardDetailModal: React.FC<Props> = ({
         <div style={{ display: "flex", gap: 6 }}>
           <button
             className="icon-btn"
-            onClick={() => setZoomed((z) => !z)}
-            aria-label="Масштаб"
+            onClick={onOpenFullscreen}
+            aria-label="На весь екран"
+            title="На весь екран"
           >
-            {zoomed ? <ZoomOut size={17} /> : <ZoomIn size={17} />}
+            <Maximize2 size={17} />
           </button>
           <button className="icon-btn" onClick={onClose} aria-label="Закрити">
             <X size={18} />
@@ -129,8 +129,8 @@ export const CardDetailModal: React.FC<Props> = ({
       </div>
 
       <div
-        className={`detail-image-stage ${zoomed ? "zoomed" : ""}`}
-        onClick={() => setZoomed((z) => !z)}
+        className="detail-image-stage"
+        onClick={onOpenFullscreen}
         onTouchStart={(e) => setTouchStartX(e.touches[0].clientX)}
         onTouchEnd={(e) => {
           if (touchStartX === null) return;
@@ -142,6 +142,17 @@ export const CardDetailModal: React.FC<Props> = ({
           }
         }}
       >
+        <button
+          className="detail-fs-hint"
+          onClick={(e) => {
+            e.stopPropagation();
+            onOpenFullscreen();
+          }}
+          aria-label="Відкрити на весь екран"
+        >
+          <Maximize2 size={13} />
+          <span>На весь екран</span>
+        </button>
         {!fullLoaded && (
           <img
             src={thumbUrl}

@@ -65,6 +65,10 @@ export const api = {
 
   saveImageToGallery: (chatId: number, msgId: number) =>
     invoke<string>("save_image_to_gallery", { chatId, msgId }),
+  setImmersiveMode: (enabled: boolean) =>
+    invoke<void>("set_immersive_mode", { enabled }),
+  setScreenOrientation: (mode: "landscape" | "portrait" | "unspecified") =>
+    invoke<void>("set_screen_orientation", { mode }),
   openExternalUrl: (url: string) => invoke<void>("open_external_url", { url }),
 
   checkForUpdates: () => invoke<UpdateInfo>("check_for_updates"),
