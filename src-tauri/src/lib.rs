@@ -25,7 +25,7 @@ mod android_installer {
         Manager, Runtime,
     };
 
-    pub struct ApkInstallerState<R: Runtime>(pub PluginHandle<R>);
+    pub struct ApkInstallerState<R: Runtime>(pub Option<PluginHandle<R>>);
 
     #[derive(Serialize)]
     struct InstallArgs {
@@ -47,8 +47,15 @@ mod android_installer {
     pub fn init<R: Runtime>() -> TauriPlugin<R> {
         Builder::new("apk-installer")
             .setup(|app, api| {
-                let handle = api.register_android_plugin("dev.deku.tgvault", "ApkInstallerPlugin")?;
-                app.manage(ApkInstallerState(handle));
+                match api.register_android_plugin("dev.deku.tgvault", "ApkInstallerPlugin") {
+                    Ok(handle) => {
+                        app.manage(ApkInstallerState(Some(handle)));
+                    }
+                    Err(e) => {
+                        tracing::error!("Failed to register ApkInstallerPlugin: {e}");
+                        app.manage(ApkInstallerState::<R>(None));
+                    }
+                }
                 Ok(())
             })
             .build()
@@ -56,8 +63,11 @@ mod android_installer {
 
     pub fn install_apk<R: Runtime>(app: &tauri::AppHandle<R>, path: String) -> Result<(), String> {
         let state = app.state::<ApkInstallerState<R>>();
-        state
+        let handle = state
             .0
+            .as_ref()
+            .ok_or_else(|| "Android installer plugin unavailable".to_string())?;
+        handle
             .run_mobile_plugin::<serde_json::Value>("installApk", InstallArgs { path })
             .map(|_| ())
             .map_err(|e| e.to_string())
@@ -65,8 +75,11 @@ mod android_installer {
 
     pub fn open_external_url<R: Runtime>(app: &tauri::AppHandle<R>, url: String) -> Result<(), String> {
         let state = app.state::<ApkInstallerState<R>>();
-        state
+        let handle = state
             .0
+            .as_ref()
+            .ok_or_else(|| "Android opener plugin unavailable".to_string())?;
+        handle
             .run_mobile_plugin::<serde_json::Value>("openUrl", OpenUrlArgs { url })
             .map(|_| ())
             .map_err(|e| e.to_string())
@@ -79,8 +92,11 @@ mod android_installer {
         mime: String,
     ) -> Result<(), String> {
         let state = app.state::<ApkInstallerState<R>>();
-        state
+        let handle = state
             .0
+            .as_ref()
+            .ok_or_else(|| "Android gallery plugin unavailable".to_string())?;
+        handle
             .run_mobile_plugin::<serde_json::Value>(
                 "saveToGallery",
                 SaveImageArgs {
@@ -478,7 +494,18 @@ pub fn run() {
             let data_dir = app
                 .path()
                 .app_data_dir()
-                .expect("failed to resolve app data dir");
+                .or_else(|_| app.path().app_local_data_dir())
+                .or_else(|_| app.path().data_dir())
+                .unwrap_or_else(|_| {
+                    #[cfg(target_os = "android")]
+                    {
+                        PathBuf::from("/data/user/0/dev.deku.tgvault/files")
+                    }
+                    #[cfg(not(target_os = "android"))]
+                    {
+                        std::env::temp_dir().join("tg-vault")
+                    }
+                });
             let cache_dir = app
                 .path()
                 .app_cache_dir()
@@ -488,10 +515,8 @@ pub fn run() {
             let _ = std::fs::create_dir_all(&cache_dir);
 
             let config = Arc::new(RwLock::new(AppConfig::load(&data_dir)));
-            let db = Arc::new(
-                Database::open(&data_dir.join("vault.sqlite3"))
-                    .expect("failed to initialize SQLite database"),
-            );
+            let db_path = data_dir.join("vault.sqlite3");
+            let db = Arc::new(Database::open(&db_path)?);
             let cache = Arc::new(ImageCache::new(cache_dir.join("images"), Arc::clone(&db)));
             let tg = Arc::new(TelegramManager::new(
                 data_dir.clone(),

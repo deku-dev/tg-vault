@@ -30,7 +30,7 @@ android {
         minSdk = 24
         targetSdk = 35
         versionCode = tauriProperties.getProperty("tauri.android.versionCode", "1").toInt()
-        versionName = tauriProperties.getProperty("tauri.android.versionName", "0.1.0")
+        versionName = tauriProperties.getProperty("tauri.android.versionName", "0.1.1")
     }
     signingConfigs {
         if (keystoreProperties.getProperty("storeFile") != null) {
@@ -57,13 +57,13 @@ android {
         }
         getByName("release") {
             signingConfig = signingConfigs.findByName("release") ?: signingConfigs.getByName("debug")
-            isMinifyEnabled = true
-            proguardFiles(
-                *fileTree(".") {
-                  include("**/*.pro")
-                  exclude("build/**")
-                }.files.toTypedArray()
-            )
+            isMinifyEnabled = false
+            isShrinkResources = false
+            packaging {
+                jniLibs {
+                    useLegacyPackaging = false
+                }
+            }
         }
     }
     compileOptions {
