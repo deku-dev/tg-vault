@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from "react";
 import {
   ArrowLeft,
+  Ban,
   CloudDownload,
   Database,
   HardDrive,
@@ -8,8 +9,10 @@ import {
   LogOut,
   Pause,
   Play,
+  Plus,
   RefreshCw,
   Trash2,
+  X,
 } from "lucide-react";
 import { api, formatBytes } from "../api";
 import type {
@@ -18,6 +21,7 @@ import type {
   CacheStats,
   DownloadProgress,
   SyncProgress,
+  TagStat,
   UpdateInfo,
 } from "../types";
 
@@ -50,6 +54,45 @@ export const SettingsModal: React.FC<Props> = ({
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [downloadingApk, setDownloadingApk] = useState(false);
   const [dlProgress, setDlProgress] = useState<DownloadProgress | null>(null);
+  const [blockInput, setBlockInput] = useState("");
+  const [blockSuggestions, setBlockSuggestions] = useState<TagStat[]>([]);
+
+  useEffect(() => {
+    const chatId = config.selected_chat?.id;
+    const prefix = blockInput.trim().replace(/^#/, "");
+    if (!chatId || prefix.length < 2) {
+      setBlockSuggestions([]);
+      return;
+    }
+    const t = setTimeout(() => {
+      api
+        .getTopTags(chatId, "all", prefix, 8)
+        .then(setBlockSuggestions)
+        .catch(() => {});
+    }, 40);
+    return () => clearTimeout(t);
+  }, [blockInput, config.selected_chat?.id]);
+
+  const handleAddBlockedTags = async (raw: string) => {
+    const parts = raw
+      .split(",")
+      .map((s) => s.trim().replace(/^#/, "").toLowerCase())
+      .filter(Boolean);
+    if (parts.length === 0) return;
+    let latest = config;
+    for (const tag of parts) {
+      latest = await api.blockTag(tag);
+    }
+    onConfigChange(latest);
+    setBlockInput("");
+    setBlockSuggestions([]);
+    onToast(`Заблоковано: ${parts.join(", ")}`);
+  };
+
+  const handleUnblockTag = async (tag: string) => {
+    const latest = await api.unblockTag(tag);
+    onConfigChange(latest);
+  };
 
   const loadStats = async () => {
     try {
@@ -177,6 +220,97 @@ export const SettingsModal: React.FC<Props> = ({
             >
               <Trash2 size={15} /> Скинути індекс цього чату
             </button>
+          )}
+        </div>
+
+        {/* Blocked Tags Blacklist */}
+        <div className="panel-card">
+          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
+            <div style={{ display: "flex", alignItems: "center", gap: 8, fontWeight: 700 }}>
+              <Ban size={17} color="#f87171" />
+              <span>Заблоковані теги ({config.blocked_tags?.length ?? 0})</span>
+            </div>
+            <button
+              className={`chip ${config.blocklist_enabled ? "active" : ""}`}
+              style={{
+                borderColor: config.blocklist_enabled ? "rgba(239,68,68,0.55)" : undefined,
+                background: config.blocklist_enabled ? "rgba(239,68,68,0.18)" : undefined,
+                color: config.blocklist_enabled ? "#fca5a5" : undefined,
+              }}
+              onClick={() => savePartial({ blocklist_enabled: !config.blocklist_enabled })}
+            >
+              {config.blocklist_enabled ? "Активно" : "Вимкнено"}
+            </button>
+          </div>
+
+          <div style={{ position: "relative" }}>
+            <div style={{ display: "flex", gap: 8 }}>
+              <input
+                className="text-input"
+                placeholder="Введіть тег для блокування (напр. furry, gore)..."
+                value={blockInput}
+                onChange={(e) => setBlockInput(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") {
+                    e.preventDefault();
+                    handleAddBlockedTags(blockInput);
+                  }
+                }}
+              />
+              <button
+                className="pill-btn"
+                style={{ height: 44, padding: "0 14px", background: "#dc2626" }}
+                onClick={() => handleAddBlockedTags(blockInput)}
+              >
+                <Plus size={16} />
+              </button>
+            </div>
+
+            {blockSuggestions.length > 0 && (
+              <div className="autocomplete-menu">
+                {blockSuggestions.map((s) => (
+                  <button
+                    key={`${s.kind}-${s.tag}`}
+                    className="autocomplete-item"
+                    onMouseDown={(e) => {
+                      e.preventDefault();
+                      handleAddBlockedTags(s.tag);
+                    }}
+                  >
+                    <span>
+                      <span className="autocomplete-kind">{s.kind}</span>
+                      {s.tag}
+                    </span>
+                    <span className="autocomplete-count">{s.count.toLocaleString()}</span>
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
+
+          {config.blocked_tags && config.blocked_tags.length > 0 ? (
+            <div className="tags-cloud">
+              {config.blocked_tags.map((tag) => (
+                <button
+                  key={tag}
+                  className="chip"
+                  style={{
+                    background: "rgba(239,68,68,0.14)",
+                    borderColor: "rgba(239,68,68,0.35)",
+                    color: "#fca5a5",
+                  }}
+                  onClick={() => handleUnblockTag(tag)}
+                  title="Натисніть щоб розблокувати"
+                >
+                  <span>{tag}</span>
+                  <X size={12} />
+                </button>
+              ))}
+            </div>
+          ) : (
+            <div style={{ fontSize: 12.5, color: "var(--text-dim)" }}>
+              Список порожній. Ви також можете блокувати теги кнопкою 🚫 прямо в картці.
+            </div>
           )}
         </div>
 

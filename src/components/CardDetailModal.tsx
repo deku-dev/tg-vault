@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from "react";
 import {
+  Ban,
   ChevronLeft,
   ChevronRight,
   Copy,
@@ -23,6 +24,7 @@ interface Props {
   onNavigate: (newIndex: number) => void;
   onToggleFavorite: (item: CardItem) => void;
   onAddFilterToken: (token: string) => void;
+  onBlockTag: (tag: string) => void;
   onFilterAuthor: (author: string) => void;
   onToast: (msg: string) => void;
 }
@@ -34,6 +36,7 @@ export const CardDetailModal: React.FC<Props> = ({
   onNavigate,
   onToggleFavorite,
   onAddFilterToken,
+  onBlockTag,
   onFilterAuthor,
   onToast,
 }) => {
@@ -261,19 +264,27 @@ export const CardDetailModal: React.FC<Props> = ({
         {/* Hashtags */}
         {item.hashtags.length > 0 && (
           <div>
-            <div className="field-label">Хештеги (натисніть для пошуку)</div>
+            <div className="field-label">Хештеги (тап — пошук, 🚫 — заблокувати назавжди)</div>
             <div className="tags-cloud">
               {item.hashtags.map((h) => (
-                <button
-                  key={h}
-                  className="chip active"
-                  onClick={() => {
-                    onAddFilterToken(`#${h}`);
-                    onClose();
-                  }}
-                >
-                  #{h}
-                </button>
+                <div key={h} className="prompt-chip" style={{ borderColor: "var(--border-active)", background: "var(--accent-soft)" }}>
+                  <button
+                    onClick={() => {
+                      onAddFilterToken(`#${h}`);
+                      onClose();
+                    }}
+                  >
+                    #{h}
+                  </button>
+                  <button
+                    className="prompt-chip-neg"
+                    title="Заблокувати тег назавжди"
+                    style={{ color: "#fca5a5" }}
+                    onClick={() => onBlockTag(h)}
+                  >
+                    <Ban size={12} />
+                  </button>
+                </div>
               ))}
             </div>
           </div>
@@ -301,7 +312,7 @@ export const CardDetailModal: React.FC<Props> = ({
         {item.prompt_tags.length > 0 && (
           <div>
             <div className="field-label">
-              Теги промпту ({item.prompt_tags.length}) — тап щоб знайти, «−» щоб виключити
+              Теги промпту ({item.prompt_tags.length}) — тап: пошук • «−»: прибрати • 🚫: заблокувати
             </div>
             <div className="tags-cloud">
               {item.prompt_tags.map((tag) => (
@@ -317,7 +328,7 @@ export const CardDetailModal: React.FC<Props> = ({
                   </button>
                   <button
                     className="prompt-chip-neg"
-                    title="Виключити тег"
+                    title="Виключити з пошуку"
                     onClick={() => {
                       const clean = tag.split(" ")[0];
                       onAddFilterToken(`-${clean}`);
@@ -325,6 +336,14 @@ export const CardDetailModal: React.FC<Props> = ({
                     }}
                   >
                     −
+                  </button>
+                  <button
+                    className="prompt-chip-neg"
+                    title="Заблокувати тег назавжди"
+                    style={{ color: "#fca5a5" }}
+                    onClick={() => onBlockTag(tag)}
+                  >
+                    <Ban size={11} />
                   </button>
                 </div>
               ))}

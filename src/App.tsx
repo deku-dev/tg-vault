@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
+  Ban,
   CloudDownload,
   Flame,
   Hash,
@@ -272,6 +273,10 @@ export default function App() {
   }, [searchText]);
 
   const chatId = config?.selected_chat?.id ?? null;
+  const blockedKey =
+    config?.blocklist_enabled && config?.blocked_tags?.length
+      ? config.blocked_tags.join("|")
+      : "";
 
   const fetchCards = useCallback(
     async (reset: boolean) => {
@@ -287,7 +292,7 @@ export default function App() {
           author: authorFilter || undefined,
           favorites_only: favoritesOnly || undefined,
           sort,
-          limit: 40,
+          limit: 24,
           offset: nextOffset,
         });
         if (reset) {
@@ -312,7 +317,7 @@ export default function App() {
         setLoadingCards(false);
       }
     },
-    [chatId, debouncedQuery, selectedHashtags, aspectRatio, authorFilter, favoritesOnly, sort]
+    [chatId, blockedKey, debouncedQuery, selectedHashtags, aspectRatio, authorFilter, favoritesOnly, sort]
   );
 
   // Trigger fresh search whenever filters change
@@ -467,6 +472,16 @@ export default function App() {
       if (trimmed.includes(token)) return trimmed;
       return trimmed ? `${trimmed} ${token}` : token;
     });
+  };
+
+  const handleBlockTag = async (tag: string) => {
+    try {
+      const updated = await api.blockTag(tag);
+      setConfig(updated);
+      showToast(`Тег «${tag}» заблоковано`);
+    } catch (err) {
+      showToast(String(err));
+    }
   };
 
   const toggleHashtag = (tag: string) => {
@@ -629,6 +644,22 @@ export default function App() {
             Обране
           </button>
 
+          {config.blocklist_enabled && config.blocked_tags?.length > 0 && (
+            <button
+              className="chip"
+              style={{
+                background: "rgba(239,68,68,0.14)",
+                borderColor: "rgba(239,68,68,0.38)",
+                color: "#fca5a5",
+              }}
+              onClick={openSettings}
+              title="Заблоковані теги"
+            >
+              <Ban size={12} />
+              {config.blocked_tags.length}
+            </button>
+          )}
+
           {authorFilter && (
             <button className="chip active" onClick={() => setAuthorFilter("")}>
               🎨 {authorFilter} <X size={12} />
@@ -774,6 +805,7 @@ export default function App() {
           }}
           onToggleFavorite={handleToggleFavorite}
           onAddFilterToken={addSearchToken}
+          onBlockTag={handleBlockTag}
           onFilterAuthor={(a) => setAuthorFilter(a)}
           onToast={showToast}
         />

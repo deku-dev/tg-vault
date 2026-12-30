@@ -246,13 +246,42 @@ async fn get_sync_status(state: State<'_, AppState>) -> Result<SyncProgress, Str
 #[tauri::command]
 async fn search_cards(
     state: State<'_, AppState>,
-    query: SearchQuery,
+    mut query: SearchQuery,
 ) -> Result<SearchResponse, String> {
+    if query.blocked_tags.is_none() {
+        let cfg = state.config.read().await;
+        if cfg.blocklist_enabled && !cfg.blocked_tags.is_empty() {
+            query.blocked_tags = Some(cfg.blocked_tags.clone());
+        }
+    }
     let db = Arc::clone(&state.db);
     tokio::task::spawn_blocking(move || db.search_messages(&query))
         .await
         .map_err(|e| e.to_string())?
         .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn block_tag(state: State<'_, AppState>, tag: String) -> Result<AppConfig, String> {
+    let norm = tag.trim().trim_start_matches('#').to_lowercase();
+    if norm.is_empty() {
+        return Ok(state.config.read().await.clone());
+    }
+    let mut cfg = state.config.write().await;
+    if !cfg.blocked_tags.iter().any(|t| t == &norm) {
+        cfg.blocked_tags.push(norm);
+        cfg.save(&state.data_dir).map_err(|e| e.to_string())?;
+    }
+    Ok(cfg.clone())
+}
+
+#[tauri::command]
+async fn unblock_tag(state: State<'_, AppState>, tag: String) -> Result<AppConfig, String> {
+    let norm = tag.trim().trim_start_matches('#').to_lowercase();
+    let mut cfg = state.config.write().await;
+    cfg.blocked_tags.retain(|t| t != &norm);
+    cfg.save(&state.data_dir).map_err(|e| e.to_string())?;
+    Ok(cfg.clone())
 }
 
 #[tauri::command]
@@ -559,6 +588,8 @@ pub fn run() {
             stop_sync,
             get_sync_status,
             search_cards,
+            block_tag,
+            unblock_tag,
             get_top_tags,
             toggle_favorite,
             get_cache_stats,

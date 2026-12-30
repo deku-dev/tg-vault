@@ -30,7 +30,7 @@ android {
         minSdk = 24
         targetSdk = 35
         versionCode = tauriProperties.getProperty("tauri.android.versionCode", "1").toInt()
-        versionName = tauriProperties.getProperty("tauri.android.versionName", "0.1.6")
+        versionName = tauriProperties.getProperty("tauri.android.versionName", "0.1.7")
     }
     signingConfigs {
         if (keystoreProperties.getProperty("storeFile") != null) {

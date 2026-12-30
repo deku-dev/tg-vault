@@ -52,6 +52,8 @@ export const api = {
   getSyncStatus: () => invoke<SyncProgress>("get_sync_status"),
 
   searchCards: (query: SearchQuery) => invoke<SearchResponse>("search_cards", { query }),
+  blockTag: (tag: string) => invoke<AppConfig>("block_tag", { tag }),
+  unblockTag: (tag: string) => invoke<AppConfig>("unblock_tag", { tag }),
   getTopTags: (chatId: number, kind?: string, prefix?: string, limit = 40) =>
     invoke<TagStat[]>("get_top_tags", { chatId, kind, prefix, limit }),
   toggleFavorite: (chatId: number, msgId: number) =>

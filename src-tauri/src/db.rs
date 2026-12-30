@@ -79,6 +79,7 @@ pub struct SearchQuery {
     pub chat_id: i64,
     pub query: Option<String>,
     pub hashtags: Option<Vec<String>>,
+    pub blocked_tags: Option<Vec<String>>,
     pub aspect_ratio: Option<String>,
     pub author: Option<String>,
     pub favorites_only: Option<bool>,
@@ -740,6 +741,25 @@ impl Database {
             bind_values.push(nh.into());
         }
 
+        // Global blocked tags (blacklist): single indexed subquery for all blocked tags at once!
+        if let Some(blocked) = &req.blocked_tags {
+            let clean_blocked: Vec<String> = blocked
+                .iter()
+                .map(|t| t.trim().trim_start_matches('#').to_lowercase())
+                .filter(|t| !t.is_empty())
+                .collect();
+            if !clean_blocked.is_empty() {
+                let placeholders = vec!["?"; clean_blocked.len()].join(", ");
+                where_clauses.push(format!(
+                    "m.msg_id NOT IN (SELECT mt.msg_id FROM message_tags mt WHERE mt.chat_id = ? AND mt.tag IN ({placeholders}))"
+                ));
+                bind_values.push(req.chat_id.into());
+                for b in clean_blocked {
+                    bind_values.push(b.into());
+                }
+            }
+        }
+
         if let Some(ratio) = req.aspect_ratio.as_deref().filter(|s| !s.is_empty()) {
             where_clauses.push("m.aspect_ratio = ?".to_string());
             bind_values.push(ratio.to_lowercase().into());
@@ -1281,6 +1301,7 @@ mod tests {
                 chat_id: -100123456,
                 query: Some("1girl -grass #nekoxl".into()),
                 hashtags: None,
+                blocked_tags: None,
                 aspect_ratio: None,
                 author: None,
                 favorites_only: None,
@@ -1292,12 +1313,31 @@ mod tests {
         assert_eq!(res.total, 1);
         assert_eq!(res.items[0].msg_id, 1);
 
+        // Global blocked_tags filter
+        let res_blocked = db
+            .search_messages(&SearchQuery {
+                chat_id: -100123456,
+                query: None,
+                hashtags: None,
+                blocked_tags: Some(vec!["grass".into()]),
+                aspect_ratio: None,
+                author: None,
+                favorites_only: None,
+                sort: None,
+                limit: Some(20),
+                offset: Some(0),
+            })
+            .unwrap();
+        assert_eq!(res_blocked.total, 1);
+        assert_eq!(res_blocked.items[0].msg_id, 1);
+
         // Author filter
         let res2 = db
             .search_messages(&SearchQuery {
                 chat_id: -100123456,
                 query: Some("author:leaf".into()),
                 hashtags: None,
+                blocked_tags: None,
                 aspect_ratio: Some("16x9".into()),
                 author: None,
                 favorites_only: None,

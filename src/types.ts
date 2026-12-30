@@ -15,6 +15,8 @@ export interface AppConfig {
   auto_check_updates: boolean;
   prefetch_thumbs: boolean;
   update_repo: string;
+  blocked_tags: string[];
+  blocklist_enabled: boolean;
 }
 
 export interface AuthStatus {
@@ -74,6 +76,7 @@ export interface SearchQuery {
   chat_id: number;
   query?: string;
   hashtags?: string[];
+  blocked_tags?: string[];
   aspect_ratio?: string;
   author?: string;
   favorites_only?: boolean;

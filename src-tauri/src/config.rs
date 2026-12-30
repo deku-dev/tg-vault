@@ -50,6 +50,8 @@ pub struct AppConfig {
     pub auto_check_updates: bool,
     pub prefetch_thumbs: bool,
     pub update_repo: String,
+    pub blocked_tags: Vec<String>,
+    pub blocklist_enabled: bool,
 }
 
 impl Default for AppConfig {
@@ -63,6 +65,8 @@ impl Default for AppConfig {
             auto_check_updates: true,
             prefetch_thumbs: true,
             update_repo: "deku-dev/tg-vault".to_string(),
+            blocked_tags: Vec::new(),
+            blocklist_enabled: true,
         }
     }
 }

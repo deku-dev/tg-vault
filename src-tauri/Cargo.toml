@@ -1,6 +1,6 @@
 [package]
 name = "tg-vault"
-version = "0.1.6"
+version = "0.1.7"
 description = "Telegram Art & Prompt Gallery Vault"
 authors = ["deku-dev"]
 edition = "2021"
