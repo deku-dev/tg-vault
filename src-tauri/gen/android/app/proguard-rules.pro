@@ -1,0 +1,5 @@
+-keep class dev.deku.tgvault.ApkInstallerPlugin { *; }
+-keep class dev.deku.tgvault.InstallArgs { *; }
+-keep class dev.deku.tgvault.OpenUrlArgs { *; }
+-keep class dev.deku.tgvault.SaveImageArgs { *; }
+-keepattributes *Annotation*
