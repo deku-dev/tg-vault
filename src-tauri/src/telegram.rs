@@ -1018,6 +1018,7 @@ impl TelegramManager {
             // Close writer channel and wait for final SQLite flush
             drop(tx);
             let _ = writer_handle.await;
+            self.db.invalidate_tag_cache(chat.id);
             new_in_session += written_counter.load(Ordering::Relaxed);
         }
 

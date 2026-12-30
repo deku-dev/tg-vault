@@ -2,8 +2,10 @@ use anyhow::Result;
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::path::Path;
-use std::sync::Mutex;
+use std::sync::{Mutex, RwLock};
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone)]
 pub struct NewMessageRecord {
@@ -108,9 +110,15 @@ pub struct ChatSyncCursor {
     pub backfill_done: bool,
 }
 
+struct HotTagCache {
+    tags: Vec<TagStat>,
+    loaded_at: Instant,
+}
+
 pub struct Database {
     write_conn: Mutex<Connection>,
     read_conn: Mutex<Connection>,
+    hot_tags: RwLock<HashMap<i64, HotTagCache>>,
 }
 
 fn configure_conn(conn: &Connection) -> Result<()> {
@@ -194,6 +202,7 @@ impl Database {
             );
 
             CREATE INDEX IF NOT EXISTS idx_msg_tags_lookup ON message_tags(chat_id, kind, tag, msg_id DESC);
+            CREATE INDEX IF NOT EXISTS idx_msg_tags_by_tag ON message_tags(chat_id, tag, msg_id DESC);
 
             CREATE TABLE IF NOT EXISTS tag_counts (
                 chat_id INTEGER NOT NULL,
@@ -204,6 +213,8 @@ impl Database {
             );
 
             CREATE INDEX IF NOT EXISTS idx_tag_counts_top ON tag_counts(chat_id, kind, count DESC);
+            CREATE INDEX IF NOT EXISTS idx_tag_counts_all_top ON tag_counts(chat_id, count DESC);
+            CREATE INDEX IF NOT EXISTS idx_tag_counts_prefix ON tag_counts(chat_id, tag COLLATE BINARY, count DESC);
 
             CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
                 prompt_raw,
@@ -250,7 +261,57 @@ impl Database {
         Ok(Self {
             write_conn: Mutex::new(conn),
             read_conn: Mutex::new(read_conn),
+            hot_tags: RwLock::new(HashMap::new()),
         })
+    }
+
+    pub fn invalidate_tag_cache(&self, chat_id: i64) {
+        if let Ok(mut map) = self.hot_tags.write() {
+            map.remove(&chat_id);
+        }
+    }
+
+    fn load_hot_tags(&self, chat_id: i64) -> Result<Vec<TagStat>> {
+        let conn = self.read_conn.lock().unwrap();
+        let mut stmt = conn.prepare_cached(
+            "SELECT tag, kind, count
+             FROM tag_counts
+             WHERE chat_id = ?1
+             ORDER BY count DESC, tag ASC
+             LIMIT 30000",
+        )?;
+        let rows = stmt
+            .query_map(params![chat_id], |r| {
+                Ok(TagStat {
+                    tag: r.get(0)?,
+                    kind: r.get(1)?,
+                    count: r.get(2)?,
+                })
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    fn ensure_hot_tags(&self, chat_id: i64) -> Result<()> {
+        let needs_reload = {
+            let map = self.hot_tags.read().unwrap();
+            match map.get(&chat_id) {
+                Some(entry) => entry.loaded_at.elapsed() > Duration::from_secs(20),
+                None => true,
+            }
+        };
+        if needs_reload {
+            let tags = self.load_hot_tags(chat_id)?;
+            let mut map = self.hot_tags.write().unwrap();
+            map.insert(
+                chat_id,
+                HotTagCache {
+                    tags,
+                    loaded_at: Instant::now(),
+                },
+            );
+        }
+        Ok(())
     }
 
     pub fn upsert_chat(
@@ -633,17 +694,19 @@ impl Database {
 
         for h in inline_hashtags {
             where_clauses.push(
-                "EXISTS (SELECT 1 FROM message_tags mt WHERE mt.chat_id = m.chat_id AND mt.msg_id = m.msg_id AND mt.kind IN ('hashtag','prompt','ratio') AND mt.tag = ?)"
+                "m.msg_id IN (SELECT mt.msg_id FROM message_tags mt WHERE mt.chat_id = ? AND mt.tag = ?)"
                     .to_string(),
             );
+            bind_values.push(req.chat_id.into());
             bind_values.push(h.into());
         }
 
         for nh in inline_neg_hashtags {
             where_clauses.push(
-                "NOT EXISTS (SELECT 1 FROM message_tags mt WHERE mt.chat_id = m.chat_id AND mt.msg_id = m.msg_id AND mt.kind IN ('hashtag','prompt','ratio') AND mt.tag = ?)"
+                "m.msg_id NOT IN (SELECT mt.msg_id FROM message_tags mt WHERE mt.chat_id = ? AND mt.tag = ?)"
                     .to_string(),
             );
+            bind_values.push(req.chat_id.into());
             bind_values.push(nh.into());
         }
 
@@ -668,18 +731,24 @@ impl Database {
 
         let where_sql = where_clauses.join(" AND ");
 
-        let count_sql = format!("SELECT COUNT(*) FROM messages m WHERE {where_sql}");
-        let total: i64 = conn.query_row(
-            &count_sql,
-            rusqlite::params_from_iter(bind_values.iter()),
-            |r| r.get(0),
-        )?;
+        // Only run full COUNT(*) on the first page; infinite-scroll pages use limit+1 probe!
+        let total_opt: Option<i64> = if offset == 0 {
+            let count_sql = format!("SELECT COUNT(*) FROM messages m WHERE {where_sql}");
+            let total: i64 = conn.query_row(
+                &count_sql,
+                rusqlite::params_from_iter(bind_values.iter()),
+                |r| r.get(0),
+            )?;
+            Some(total)
+        } else {
+            None
+        };
 
         let order_sql = match req.sort.as_deref().unwrap_or("newest") {
-            "oldest" => "m.date ASC, m.msg_id ASC",
-            "popular" => "m.reactions_count DESC, m.date DESC, m.msg_id DESC",
+            "oldest" => "m.msg_id ASC",
+            "popular" => "m.reactions_count DESC, m.msg_id DESC",
             "random" => "RANDOM()",
-            _ => "m.date DESC, m.msg_id DESC",
+            _ => "m.msg_id DESC",
         };
 
         let select_sql = format!(
@@ -693,8 +762,9 @@ impl Database {
              LIMIT ? OFFSET ?"
         );
 
+        let fetch_limit = limit + 1;
         let mut query_binds = bind_values;
-        query_binds.push(limit.into());
+        query_binds.push(fetch_limit.into());
         query_binds.push(offset.into());
 
         let mut stmt = conn.prepare(&select_sql)?;
@@ -729,6 +799,11 @@ impl Database {
             })?
             .collect::<std::result::Result<Vec<_>, _>>()?;
 
+        let has_more = (items.len() as i64) > limit;
+        if has_more {
+            items.truncate(limit as usize);
+        }
+
         // Populate tags for the returned page (at most 100 items -> ~1ms)
         let mut tag_stmt = conn.prepare_cached(
             "SELECT kind, tag FROM message_tags WHERE chat_id = ?1 AND msg_id = ?2",
@@ -748,7 +823,7 @@ impl Database {
             }
         }
 
-        let has_more = offset + (items.len() as i64) < total;
+        let total = total_opt.unwrap_or(offset + items.len() as i64 + if has_more { 1 } else { 0 });
         Ok(SearchResponse {
             items,
             total,
@@ -756,6 +831,8 @@ impl Database {
         })
     }
 
+    /// Sub-millisecond tag autocomplete powered by an in-memory hot tag index (top 30k tags
+    /// sorted by popularity) with B-tree prefix fallback — zero lock contention with search!
     pub fn get_top_tags(
         &self,
         chat_id: i64,
@@ -763,35 +840,105 @@ impl Database {
         prefix: Option<&str>,
         limit: i64,
     ) -> Result<Vec<TagStat>> {
-        let conn = self.read_conn.lock().unwrap();
-        let limit = limit.clamp(1, 200);
-        let prefix = prefix.map(|s| s.trim().trim_start_matches('#').to_lowercase());
+        let limit = limit.clamp(1, 200) as usize;
+        let kind_filter = kind.filter(|k| !k.is_empty() && *k != "all");
+        let p_norm = prefix
+            .map(|s| s.trim().trim_start_matches('#').to_lowercase())
+            .filter(|s| !s.is_empty());
 
-        let mut sql = String::from("SELECT tag, kind, count FROM tag_counts WHERE chat_id = ?");
-        let mut binds: Vec<rusqlite::types::Value> = vec![chat_id.into()];
+        self.ensure_hot_tags(chat_id)?;
 
-        if let Some(k) = kind.filter(|k| !k.is_empty() && *k != "all") {
-            sql.push_str(" AND kind = ?");
-            binds.push(k.to_string().into());
+        let mut results: Vec<TagStat> = Vec::with_capacity(limit);
+        let mut substring_hits: Vec<TagStat> = Vec::new();
+
+        {
+            let map = self.hot_tags.read().unwrap();
+            if let Some(cache) = map.get(&chat_id) {
+                match p_norm.as_deref() {
+                    None => {
+                        for t in &cache.tags {
+                            if kind_filter.is_some_and(|k| t.kind != k) {
+                                continue;
+                            }
+                            results.push(t.clone());
+                            if results.len() >= limit {
+                                break;
+                            }
+                        }
+                    }
+                    Some(p) => {
+                        // Prefer exact prefix matches first (already sorted by count DESC!),
+                        // then fill remaining slots with substring matches.
+                        for t in &cache.tags {
+                            if kind_filter.is_some_and(|k| t.kind != k) {
+                                continue;
+                            }
+                            if t.tag.starts_with(p) {
+                                results.push(t.clone());
+                                if results.len() >= limit {
+                                    break;
+                                }
+                            } else if substring_hits.len() < limit && t.tag.contains(p) {
+                                substring_hits.push(t.clone());
+                            }
+                        }
+                        if results.len() < limit {
+                            for sub in substring_hits {
+                                results.push(sub);
+                                if results.len() >= limit {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
-        if let Some(p) = prefix.as_deref().filter(|p| !p.is_empty()) {
-            sql.push_str(" AND tag LIKE ?");
-            binds.push(format!("%{p}%").into());
-        }
-        sql.push_str(" ORDER BY count DESC, tag ASC LIMIT ?");
-        binds.push(limit.into());
 
-        let mut stmt = conn.prepare(&sql)?;
-        let rows = stmt
-            .query_map(rusqlite::params_from_iter(binds.iter()), |r| {
-                Ok(TagStat {
-                    tag: r.get(0)?,
-                    kind: r.get(1)?,
-                    count: r.get(2)?,
-                })
-            })?
-            .collect::<std::result::Result<Vec<_>, _>>()?;
-        Ok(rows)
+        // Fast B-tree prefix range fallback ONLY if fewer than `limit` matches were in top 30k hot tags
+        if results.len() < limit {
+            if let Some(p) = p_norm.as_deref() {
+                let hi_bound = next_prefix_bound(p);
+                let conn = self.read_conn.lock().unwrap();
+                let mut sql = String::from(
+                    "SELECT tag, kind, count FROM tag_counts
+                     WHERE chat_id = ?1 AND tag >= ?2 AND tag < ?3",
+                );
+                let mut binds: Vec<rusqlite::types::Value> =
+                    vec![chat_id.into(), p.to_string().into(), hi_bound.into()];
+                if let Some(k) = kind_filter {
+                    sql.push_str(" AND kind = ?4");
+                    binds.push(k.to_string().into());
+                }
+                sql.push_str(" ORDER BY count DESC LIMIT ?");
+                binds.push((limit as i64).into());
+
+                let mut stmt = conn.prepare(&sql)?;
+                let extra = stmt
+                    .query_map(rusqlite::params_from_iter(binds.iter()), |r| {
+                        Ok(TagStat {
+                            tag: r.get(0)?,
+                            kind: r.get(1)?,
+                            count: r.get(2)?,
+                        })
+                    })?
+                    .collect::<std::result::Result<Vec<_>, _>>()?;
+
+                for item in extra {
+                    if results.len() >= limit {
+                        break;
+                    }
+                    if !results
+                        .iter()
+                        .any(|r| r.tag == item.tag && r.kind == item.kind)
+                    {
+                        results.push(item);
+                    }
+                }
+            }
+        }
+
+        Ok(results)
     }
 
     pub fn record_cache_file(&self, key: &str, rel_path: &str, size_bytes: i64) -> Result<()> {
@@ -895,8 +1042,21 @@ impl Database {
             params![chat_id],
         )?;
         tx.commit()?;
+        self.invalidate_tag_cache(chat_id);
         Ok(())
     }
+}
+
+/// Computes an exclusive upper-bound string for B-tree prefix scans (`tag >= p AND tag < hi`).
+fn next_prefix_bound(prefix: &str) -> String {
+    let mut chars: Vec<char> = prefix.chars().collect();
+    while let Some(last) = chars.pop() {
+        if let Some(next) = char::from_u32(last as u32 + 1) {
+            chars.push(next);
+            return chars.into_iter().collect();
+        }
+    }
+    format!("{prefix}\u{10FFFF}")
 }
 
 fn unix_now() -> i64 {

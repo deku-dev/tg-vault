@@ -256,9 +256,9 @@ export default function App() {
     })();
   }, []);
 
-  // Debounce search text
+  // Debounce full-gallery search slightly so typing to pick an autocomplete tag stays silky smooth
   useEffect(() => {
-    const t = setTimeout(() => setDebouncedQuery(searchText), 200);
+    const t = setTimeout(() => setDebouncedQuery(searchText), 380);
     return () => clearTimeout(t);
   }, [searchText]);
 
@@ -283,6 +283,7 @@ export default function App() {
         });
         if (reset) {
           setItems(res.items);
+          setTotal(res.total);
           offsetRef.current = res.items.length;
         } else {
           setItems((prev) => {
@@ -295,7 +296,6 @@ export default function App() {
           });
           offsetRef.current = nextOffset + res.items.length;
         }
-        setTotal(res.total);
         setHasMore(res.has_more);
       } catch (err) {
         console.error(err);
@@ -357,7 +357,9 @@ export default function App() {
     };
   }, [chatId, fetchCards]);
 
-  // Tag autocomplete based on last word in search bar
+  const acReqRef = useRef(0);
+
+  // Instant in-memory tag autocomplete based on last word in search bar
   useEffect(() => {
     if (!chatId || !showSuggestions) {
       setSuggestions([]);
@@ -365,18 +367,24 @@ export default function App() {
     }
     const parts = searchText.split(/\s+/);
     const last = (parts[parts.length - 1] ?? "").replace(/^-/, "");
-    if (last.length < 2) {
+    const isHash = last.startsWith("#");
+    const prefix = last.replace(/^#/, "");
+    if ((!isHash && prefix.length < 2) || (isHash && prefix.length < 1)) {
       setSuggestions([]);
       return;
     }
-    const kind = last.startsWith("#") ? "hashtag" : "all";
-    const prefix = last.replace(/^#/, "");
+    const kind = isHash ? "hashtag" : "all";
+    const reqId = ++acReqRef.current;
     const timer = setTimeout(() => {
       api
-        .getTopTags(chatId, kind, prefix, 10)
-        .then(setSuggestions)
+        .getTopTags(chatId, kind, prefix, 12)
+        .then((res) => {
+          if (acReqRef.current === reqId) {
+            setSuggestions(res);
+          }
+        })
         .catch(() => {});
-    }, 120);
+    }, 30);
     return () => clearTimeout(timer);
   }, [chatId, searchText, showSuggestions]);
 
@@ -409,7 +417,9 @@ export default function App() {
       replacement = s.tag.includes(" ") ? `${neg}"${s.tag}"` : `${neg}${s.tag}`;
     }
     parts[parts.length - 1] = replacement;
-    setSearchText(parts.join(" ") + " ");
+    const nextText = parts.join(" ") + " ";
+    setSearchText(nextText);
+    setDebouncedQuery(nextText);
     setShowSuggestions(false);
   };
 
@@ -546,6 +556,12 @@ export default function App() {
               value={searchText}
               onFocus={() => setShowSuggestions(true)}
               onBlur={() => setTimeout(() => setShowSuggestions(false), 180)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter") {
+                  setDebouncedQuery(searchText);
+                  setShowSuggestions(false);
+                }
+              }}
               onChange={(e) => setSearchText(e.target.value)}
             />
             {searchText && (
