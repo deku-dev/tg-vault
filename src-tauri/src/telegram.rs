@@ -145,6 +145,34 @@ impl TelegramManager {
         Ok(client)
     }
 
+    /// Instant local-only auth check for fast (<50ms) cold app startup, even offline.
+    pub async fn auth_status_local(&self) -> AuthStatus {
+        let cfg = self.config.read().await.clone();
+        let has_creds = cfg.api_id.is_some()
+            && cfg
+                .api_hash
+                .as_deref()
+                .map(|s| !s.trim().is_empty())
+                .unwrap_or(false);
+        let pw_hint = {
+            let pw = self.password_token.lock().await;
+            pw.as_ref()
+                .map(|t| t.hint().unwrap_or_default().to_string())
+        };
+        let has_login = has_creds && self.session.has_saved_login();
+        AuthStatus {
+            connected: false,
+            authorized: has_login,
+            has_api_credentials: has_creds,
+            api_id: cfg.api_id,
+            user_name: None,
+            username: None,
+            phone: None,
+            needs_password: pw_hint.is_some(),
+            password_hint: pw_hint,
+        }
+    }
+
     pub async fn auth_status(&self) -> AuthStatus {
         let cfg = self.config.read().await.clone();
         let has_creds = cfg.api_id.is_some()
@@ -202,10 +230,10 @@ impl TelegramManager {
                     password_hint: pw_hint,
                 },
                 Err(e) => {
-                    warn!("is_authorized error: {e}");
+                    warn!("is_authorized error (offline/network): {e}");
                     AuthStatus {
                         connected: false,
-                        authorized: false,
+                        authorized: self.session.has_saved_login(),
                         has_api_credentials: true,
                         api_id: cfg.api_id,
                         user_name: None,
@@ -218,7 +246,7 @@ impl TelegramManager {
             },
             Err(_) => AuthStatus {
                 connected: false,
-                authorized: false,
+                authorized: self.session.has_saved_login(),
                 has_api_credentials: true,
                 api_id: cfg.api_id,
                 user_name: None,

@@ -140,7 +140,10 @@ async fn update_config(state: State<'_, AppState>, config: AppConfig) -> Result<
 }
 
 #[tauri::command]
-async fn auth_status(state: State<'_, AppState>) -> Result<AuthStatus, String> {
+async fn auth_status(state: State<'_, AppState>, local_only: Option<bool>) -> Result<AuthStatus, String> {
+    if local_only.unwrap_or(false) {
+        return Ok(state.tg.auth_status_local().await);
+    }
     Ok(state.tg.auth_status().await)
 }
 
@@ -524,6 +527,11 @@ pub fn run() {
                 Arc::clone(&cache),
                 Arc::clone(&config),
             ));
+
+            let db_for_idx = Arc::clone(&db);
+            tauri::async_runtime::spawn_blocking(move || {
+                db_for_idx.ensure_background_indexes();
+            });
 
             app.manage(AppState {
                 data_dir,

@@ -226,22 +226,31 @@ export default function App() {
     return () => clearTimeout(t);
   }, [toast]);
 
-  // Initial boot
+  // Instant local-first boot (opens cached gallery in <200ms without waiting for Telegram network)
   useEffect(() => {
     (async () => {
       try {
-        const [cfg, st, syncSt] = await Promise.all([
+        const [cfg, localAuth, syncSt] = await Promise.all([
           api.getConfig(),
-          api.authStatus(),
+          api.authStatus(true),
           api.getSyncStatus(),
         ]);
         setConfig(cfg);
-        setAuth(st);
+        setAuth(localAuth);
         setSync(syncSt);
+        setBooting(false);
 
-        if (st.authorized && cfg.selected_chat && cfg.auto_sync_on_start) {
-          api.startSync(true).catch(() => {});
-        }
+        // Verify live Telegram session & profile in background
+        api
+          .authStatus(false)
+          .then((liveAuth) => {
+            setAuth(liveAuth);
+            if (liveAuth.authorized && cfg.selected_chat && cfg.auto_sync_on_start) {
+              api.startSync(true).catch(() => {});
+            }
+          })
+          .catch(() => {});
+
         if (cfg.auto_check_updates) {
           api
             .checkForUpdates()

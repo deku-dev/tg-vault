@@ -33,7 +33,8 @@ export const api = {
   getConfig: () => invoke<AppConfig>("get_config"),
   updateConfig: (config: AppConfig) => invoke<AppConfig>("update_config", { config }),
 
-  authStatus: () => invoke<AuthStatus>("auth_status"),
+  authStatus: (localOnly = false) =>
+    invoke<AuthStatus>("auth_status", { localOnly }),
   requestLoginCode: (apiId: number, apiHash: string, phone: string) =>
     invoke<void>("request_login_code", { apiId, apiHash, phone }),
   submitLoginCode: (code: string) => invoke<AuthStatus>("submit_login_code", { code }),

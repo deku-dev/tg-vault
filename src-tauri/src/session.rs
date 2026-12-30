@@ -87,6 +87,22 @@ impl JsonFileSession {
         Ok(())
     }
 
+    /// Instant local check (0ms, no network) whether a logged-in Telegram session is already saved.
+    pub fn has_saved_login(&self) -> bool {
+        let Ok(guard) = self.data.lock() else {
+            return false;
+        };
+        guard.peer_infos.values().any(|p| {
+            matches!(
+                p,
+                PeerInfo::User {
+                    is_self: Some(true),
+                    ..
+                }
+            )
+        })
+    }
+
     fn persist(&self, data: &SessionData) -> Result<(), FileSessionError> {
         if let Some(parent) = self.path.parent() {
             std::fs::create_dir_all(parent).map_err(|e| FileSessionError::Io(e.to_string()))?;

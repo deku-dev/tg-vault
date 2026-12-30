@@ -202,7 +202,6 @@ impl Database {
             );
 
             CREATE INDEX IF NOT EXISTS idx_msg_tags_lookup ON message_tags(chat_id, kind, tag, msg_id DESC);
-            CREATE INDEX IF NOT EXISTS idx_msg_tags_by_tag ON message_tags(chat_id, tag, msg_id DESC);
 
             CREATE TABLE IF NOT EXISTS tag_counts (
                 chat_id INTEGER NOT NULL,
@@ -213,8 +212,6 @@ impl Database {
             );
 
             CREATE INDEX IF NOT EXISTS idx_tag_counts_top ON tag_counts(chat_id, kind, count DESC);
-            CREATE INDEX IF NOT EXISTS idx_tag_counts_all_top ON tag_counts(chat_id, count DESC);
-            CREATE INDEX IF NOT EXISTS idx_tag_counts_prefix ON tag_counts(chat_id, tag COLLATE BINARY, count DESC);
 
             CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
                 prompt_raw,
@@ -265,6 +262,19 @@ impl Database {
         })
     }
 
+    /// Build newer performance indexes asynchronously AFTER the UI has already launched,
+    /// so upgrading an existing large database never blocks app startup!
+    pub fn ensure_background_indexes(&self) {
+        let conn = self.write_conn.lock().unwrap();
+        let _ = conn.execute_batch(
+            "
+            CREATE INDEX IF NOT EXISTS idx_tag_counts_all_top ON tag_counts(chat_id, count DESC);
+            CREATE INDEX IF NOT EXISTS idx_tag_counts_prefix ON tag_counts(chat_id, tag COLLATE BINARY, count DESC);
+            CREATE INDEX IF NOT EXISTS idx_msg_tags_by_tag ON message_tags(chat_id, tag, msg_id DESC);
+            ",
+        );
+    }
+
     pub fn invalidate_tag_cache(&self, chat_id: i64) {
         if let Ok(mut map) = self.hot_tags.write() {
             map.remove(&chat_id);
@@ -273,14 +283,16 @@ impl Database {
 
     fn load_hot_tags(&self, chat_id: i64) -> Result<Vec<TagStat>> {
         let conn = self.read_conn.lock().unwrap();
+        // Prefer tags with count >= 2 first (fast even on huge DBs before background index finishes),
+        // fallback to all tags when the channel is still small.
         let mut stmt = conn.prepare_cached(
             "SELECT tag, kind, count
              FROM tag_counts
-             WHERE chat_id = ?1
+             WHERE chat_id = ?1 AND count >= 2
              ORDER BY count DESC, tag ASC
-             LIMIT 30000",
+             LIMIT 25000",
         )?;
-        let rows = stmt
+        let mut rows = stmt
             .query_map(params![chat_id], |r| {
                 Ok(TagStat {
                     tag: r.get(0)?,
@@ -289,6 +301,24 @@ impl Database {
                 })
             })?
             .collect::<std::result::Result<Vec<_>, _>>()?;
+        if rows.len() < 200 {
+            let mut stmt_all = conn.prepare_cached(
+                "SELECT tag, kind, count
+                 FROM tag_counts
+                 WHERE chat_id = ?1
+                 ORDER BY count DESC, tag ASC
+                 LIMIT 25000",
+            )?;
+            rows = stmt_all
+                .query_map(params![chat_id], |r| {
+                    Ok(TagStat {
+                        tag: r.get(0)?,
+                        kind: r.get(1)?,
+                        count: r.get(2)?,
+                    })
+                })?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+        }
         Ok(rows)
     }
 
