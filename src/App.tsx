@@ -317,25 +317,36 @@ export default function App() {
     }
   }, [chatId, fetchCards]);
 
-  // Listen to live Rust sync events and auto-refresh grid while initial messages pour in
+  const itemsCountRef = useRef(0);
+  itemsCountRef.current = items.length;
+
+  // Listen to live Rust sync events without wiping user's scroll position mid-browse
   useEffect(() => {
     let unlisten: (() => void) | null = null;
     api
       .onSyncProgress((progress) => {
         setSync(progress);
         const now = Date.now();
+        if (progress.chat_id !== chatId) return;
+
+        // Immediately populate empty gallery as soon as first posts arrive, or refresh when sync finishes
         if (
-          progress.chat_id === chatId &&
-          (now - lastSyncRefreshRef.current > 2500 || !progress.running)
+          !progress.running ||
+          (itemsCountRef.current === 0 && progress.total_cached > 0 && now - lastSyncRefreshRef.current > 800)
         ) {
           lastSyncRefreshRef.current = now;
           fetchCards(true);
-          if (chatId) {
-            api
-              .getTopTags(chatId, "hashtag", undefined, 25)
-              .then(setTopHashtags)
-              .catch(() => {});
-          }
+          api
+            .getTopTags(chatId, "hashtag", undefined, 25)
+            .then(setTopHashtags)
+            .catch(() => {});
+        } else if (now - lastSyncRefreshRef.current > 8000) {
+          // Quietly refresh tag counts every 8s without disturbing scroll position
+          lastSyncRefreshRef.current = now;
+          api
+            .getTopTags(chatId, "hashtag", undefined, 25)
+            .then(setTopHashtags)
+            .catch(() => {});
         }
       })
       .then((u) => {

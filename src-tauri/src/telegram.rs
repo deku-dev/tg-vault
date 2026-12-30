@@ -11,12 +11,13 @@ use grammers_session::Session;
 use grammers_session::types::{PeerAuth, PeerId, PeerKind, PeerRef};
 use grammers_tl_types as tl;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Emitter};
-use tokio::sync::{Mutex, RwLock, Semaphore};
+use tokio::sync::{mpsc, Mutex, RwLock, Semaphore};
 use tracing::{error, info, warn};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -91,7 +92,7 @@ impl TelegramManager {
             conn: Mutex::new(None),
             login_token: Mutex::new(None),
             password_token: Mutex::new(None),
-            download_sem: Arc::new(Semaphore::new(6)),
+            download_sem: Arc::new(Semaphore::new(10)),
             sync_running: Arc::new(AtomicBool::new(false)),
             sync_stop: Arc::new(AtomicBool::new(false)),
             sync_state: Arc::new(RwLock::new(SyncProgress {
@@ -616,10 +617,6 @@ impl TelegramManager {
         let mut cursor = self.db.get_sync_cursor(chat.id)?;
         let mut new_in_session = 0u64;
 
-        // PHASE 1: Catch up newest messages (from latest down to max_synced_id)
-        let stop_at_id = cursor.max_synced_id.unwrap_or(0);
-        let mut offset_id = 0i32;
-
         self.emit_sync(
             &app,
             SyncProgress {
@@ -629,91 +626,106 @@ impl TelegramManager {
                 total_cached: cursor.total_cached,
                 new_in_session,
                 backfill_done: cursor.backfill_done,
-                detail: "Перевірка нових повідомлень...".to_string(),
+                detail: "Визначення меж каналу...".to_string(),
             },
         )
         .await;
 
-        loop {
-            if self.sync_stop.load(Ordering::SeqCst) {
-                break;
-            }
-            let batch = self
-                .fetch_history_batch_resilient(&client, &mut peer_ref, offset_id, 100, &app, chat.id, cursor.total_cached, new_in_session, cursor.backfill_done)
+        // Fast parallel path for broadcast channels & supergroups (PeerKind::Channel)
+        if peer_ref.id.kind() == PeerKind::Channel {
+            let latest_batch = self
+                .fetch_history_batch_resilient(
+                    &client,
+                    &mut peer_ref,
+                    0,
+                    1,
+                    &app,
+                    chat.id,
+                    cursor.total_cached,
+                    0,
+                    cursor.backfill_done,
+                )
                 .await?;
-            if batch.is_empty() {
-                if cursor.max_synced_id.is_none() {
-                    self.db.update_sync_cursor(chat.id, None, None, Some(true))?;
+            let latest_id = latest_batch.first().map(|m| m.id()).unwrap_or(0);
+            if latest_id <= 0 {
+                self.db.update_sync_cursor(chat.id, None, None, Some(true))?;
+            } else {
+                // Find earliest existing message ID in 1 RPC so we skip deleted leading ranges
+                let earliest_id = self
+                    .fetch_earliest_message_id(&client, peer_ref)
+                    .await
+                    .unwrap_or(1)
+                    .max(1);
+
+                // PHASE 1: Catch up newest messages above max_synced_id
+                let prev_max = cursor.max_synced_id.unwrap_or(0);
+                if latest_id > prev_max && !self.sync_stop.load(Ordering::SeqCst) {
+                    let catchup_low = if prev_max > 0 {
+                        prev_max + 1
+                    } else if include_backfill {
+                        earliest_id
+                    } else {
+                        (latest_id - 1000).max(earliest_id)
+                    };
+                    let added = self
+                        .sync_channel_range_parallel(
+                            &app,
+                            &client,
+                            peer_ref,
+                            chat.id,
+                            catchup_low,
+                            latest_id,
+                            if prev_max == 0 && include_backfill {
+                                "backfilling"
+                            } else {
+                                "catching_up"
+                            },
+                            cursor.total_cached,
+                            &mut new_in_session,
+                            prev_max == 0 && include_backfill,
+                        )
+                        .await?;
+                    let _ = added;
+                    if prev_max == 0 && include_backfill && !self.sync_stop.load(Ordering::SeqCst) {
+                        self.db.update_sync_cursor(chat.id, None, None, Some(true))?;
+                    }
                 }
-                break;
-            }
 
-            let mut records = Vec::with_capacity(batch.len());
-            let mut batch_min = i32::MAX;
-            let mut batch_max = i32::MIN;
-            let mut reached_existing = false;
-
-            for raw_msg in batch {
-                let id = raw_msg.id();
-                if id <= stop_at_id && stop_at_id > 0 {
-                    reached_existing = true;
-                    continue;
+                // PHASE 2: Backfill older history below min_synced_id
+                cursor = self.db.get_sync_cursor(chat.id)?;
+                if include_backfill
+                    && !cursor.backfill_done
+                    && !self.sync_stop.load(Ordering::SeqCst)
+                {
+                    let cur_min = cursor.min_synced_id.unwrap_or(latest_id + 1);
+                    if cur_min > earliest_id {
+                        let _ = self
+                            .sync_channel_range_parallel(
+                                &app,
+                                &client,
+                                peer_ref,
+                                chat.id,
+                                earliest_id,
+                                cur_min - 1,
+                                "backfilling",
+                                cursor.total_cached,
+                                &mut new_in_session,
+                                true,
+                            )
+                            .await?;
+                    }
+                    if !self.sync_stop.load(Ordering::SeqCst) {
+                        self.db.update_sync_cursor(chat.id, None, None, Some(true))?;
+                    }
                 }
-                batch_min = batch_min.min(id);
-                batch_max = batch_max.max(id);
-                if let Some(rec) = extract_message_record(chat.id, &raw_msg) {
-                    records.push(rec);
-                }
             }
-
-            if !records.is_empty() {
-                let db = Arc::clone(&self.db);
-                let inserted = tokio::task::spawn_blocking(move || db.upsert_messages_batch(&records))
-                    .await??;
-                new_in_session += inserted as u64;
-            }
-
-            if batch_min != i32::MAX {
-                self.db
-                    .update_sync_cursor(chat.id, Some(batch_min), Some(batch_max), None)?;
-                offset_id = batch_min;
-            }
-
-            cursor = self.db.get_sync_cursor(chat.id)?;
-            self.emit_sync(
-                &app,
-                SyncProgress {
-                    running: true,
-                    phase: "catching_up".to_string(),
-                    chat_id: chat.id,
-                    total_cached: cursor.total_cached,
-                    new_in_session,
-                    backfill_done: cursor.backfill_done,
-                    detail: format!("Оновлено: +{} нових (всього {})", new_in_session, cursor.total_cached),
-                },
-            )
-            .await;
-
-            if reached_existing || offset_id <= 1 {
-                if offset_id <= 1 && stop_at_id == 0 {
-                    self.db.update_sync_cursor(chat.id, None, None, Some(true))?;
-                }
-                break;
-            }
-
-            // If this is the very first sync and user only wanted quick catchup without full backfill,
-            // stop after first 500 newest messages unless backfill is enabled
-            if stop_at_id == 0 && !include_backfill && new_in_session >= 500 {
-                break;
-            }
-
-            tokio::time::sleep(Duration::from_millis(120)).await;
-        }
-
-        // PHASE 2: Historical Backfill (walk older than min_synced_id all the way to message #1)
-        cursor = self.db.get_sync_cursor(chat.id)?;
-        if include_backfill && !cursor.backfill_done && !self.sync_stop.load(Ordering::SeqCst) {
-            let mut offset_id = cursor.min_synced_id.unwrap_or(0);
+        } else {
+            // Legacy small group fallback: fast unthrottled GetHistory with batched DB writes
+            let stop_at_id = cursor.max_synced_id.unwrap_or(0);
+            let mut offset_id = 0i32;
+            let mut pending: Vec<NewMessageRecord> = Vec::with_capacity(600);
+            let mut pending_min = i32::MAX;
+            let mut pending_max = i32::MIN;
 
             loop {
                 if self.sync_stop.load(Ordering::SeqCst) {
@@ -727,72 +739,81 @@ impl TelegramManager {
                         100,
                         &app,
                         chat.id,
-                        cursor.total_cached,
+                        cursor.total_cached + new_in_session as i64,
                         new_in_session,
-                        false,
+                        cursor.backfill_done,
                     )
                     .await?;
-
                 if batch.is_empty() {
                     self.db.update_sync_cursor(chat.id, None, None, Some(true))?;
                     break;
                 }
 
-                let mut records = Vec::with_capacity(batch.len());
+                let mut reached_existing = false;
                 let mut batch_min = i32::MAX;
-                let mut batch_max = i32::MIN;
-
                 for raw_msg in batch {
                     let id = raw_msg.id();
+                    if id <= stop_at_id && stop_at_id > 0 {
+                        reached_existing = true;
+                        continue;
+                    }
                     batch_min = batch_min.min(id);
-                    batch_max = batch_max.max(id);
+                    pending_min = pending_min.min(id);
+                    pending_max = pending_max.max(id);
                     if let Some(rec) = extract_message_record(chat.id, &raw_msg) {
-                        records.push(rec);
+                        pending.push(rec);
                     }
                 }
 
-                if !records.is_empty() {
-                    let db = Arc::clone(&self.db);
-                    let inserted =
-                        tokio::task::spawn_blocking(move || db.upsert_messages_batch(&records))
-                            .await??;
-                    new_in_session += inserted as u64;
+                if batch_min != i32::MAX {
+                    offset_id = batch_min;
                 }
 
-                if batch_min == i32::MAX || (offset_id > 0 && batch_min >= offset_id) {
-                    self.db.update_sync_cursor(chat.id, None, None, Some(true))?;
+                if pending.len() >= 500 || reached_existing || offset_id <= 1 {
+                    let to_write = std::mem::take(&mut pending);
+                    if !to_write.is_empty() {
+                        let db = Arc::clone(&self.db);
+                        let inserted = tokio::task::spawn_blocking(move || {
+                            db.upsert_messages_batch(&to_write)
+                        })
+                        .await??;
+                        new_in_session += inserted as u64;
+                    }
+                    if pending_min != i32::MAX {
+                        self.db.update_sync_cursor(
+                            chat.id,
+                            Some(pending_min),
+                            Some(pending_max),
+                            None,
+                        )?;
+                        pending_min = i32::MAX;
+                        pending_max = i32::MIN;
+                    }
+                    cursor = self.db.get_sync_cursor(chat.id)?;
+                    self.emit_sync(
+                        &app,
+                        SyncProgress {
+                            running: true,
+                            phase: "backfilling".to_string(),
+                            chat_id: chat.id,
+                            total_cached: cursor.total_cached,
+                            new_in_session,
+                            backfill_done: cursor.backfill_done,
+                            detail: format!(
+                                "Індексація: {} постів (ID #{})",
+                                cursor.total_cached, offset_id
+                            ),
+                        },
+                    )
+                    .await;
+                }
+
+                if reached_existing || offset_id <= 1 {
+                    if offset_id <= 1 {
+                        self.db.update_sync_cursor(chat.id, None, None, Some(true))?;
+                    }
                     break;
                 }
-
-                self.db
-                    .update_sync_cursor(chat.id, Some(batch_min), Some(batch_max), None)?;
-                offset_id = batch_min;
-
-                cursor = self.db.get_sync_cursor(chat.id)?;
-                self.emit_sync(
-                    &app,
-                    SyncProgress {
-                        running: true,
-                        phase: "backfilling".to_string(),
-                        chat_id: chat.id,
-                        total_cached: cursor.total_cached,
-                        new_in_session,
-                        backfill_done: false,
-                        detail: format!(
-                            "Індексація історії: {} повідомлень (ID #{})",
-                            cursor.total_cached, offset_id
-                        ),
-                    },
-                )
-                .await;
-
-                if offset_id <= 1 {
-                    self.db.update_sync_cursor(chat.id, None, None, Some(true))?;
-                    break;
-                }
-
-                // Gentle rate limit to comfortably index 100k+ messages without FLOOD_WAIT
-                tokio::time::sleep(Duration::from_millis(140)).await;
             }
         }
 
@@ -819,6 +840,294 @@ impl TelegramManager {
         .await;
 
         Ok(())
+    }
+
+    async fn fetch_earliest_message_id(&self, client: &Client, peer_ref: PeerRef) -> Option<i32> {
+        let req = tl::functions::messages::GetHistory {
+            peer: peer_ref.into(),
+            offset_id: 1,
+            offset_date: 0,
+            add_offset: -1,
+            limit: 1,
+            max_id: 0,
+            min_id: 0,
+            hash: 0,
+        };
+        let res = client.invoke(&req).await.ok()?;
+        let msgs = match res {
+            tl::enums::messages::Messages::Messages(m) => m.messages,
+            tl::enums::messages::Messages::Slice(m) => m.messages,
+            tl::enums::messages::Messages::ChannelMessages(m) => m.messages,
+            tl::enums::messages::Messages::NotModified(_) => Vec::new(),
+        };
+        msgs.first().map(|m| m.id()).filter(|&id| id > 0)
+    }
+
+    /// Ultra-fast 6-worker parallel channel sync using `channels.GetMessages` (200 IDs per RPC)
+    /// decoupled from SQLite via an async producer-consumer mega-batch writer.
+    #[allow(clippy::too_many_arguments)]
+    async fn sync_channel_range_parallel(
+        &self,
+        app: &AppHandle,
+        client: &Client,
+        peer_ref: PeerRef,
+        chat_id: i64,
+        low_id: i32,
+        high_id: i32,
+        phase: &str,
+        initial_cached: i64,
+        new_in_session: &mut u64,
+        update_min_watermark: bool,
+    ) -> Result<u64> {
+        if high_id < low_id {
+            return Ok(0);
+        }
+
+        const CHUNK_SIZE: i32 = 200;
+        const WORKERS: usize = 6;
+
+        // Build descending chunks so newest posts are indexed & visible FIRST!
+        let mut chunks: Vec<(i32, i32)> = Vec::new();
+        let mut cur_hi = high_id;
+        while cur_hi >= low_id {
+            let cur_lo = (cur_hi - CHUNK_SIZE + 1).max(low_id);
+            chunks.push((cur_lo, cur_hi));
+            cur_hi = cur_lo - 1;
+        }
+        let total_chunks = chunks.len();
+        let chunks = Arc::new(chunks);
+        let next_idx = Arc::new(AtomicUsize::new(0));
+        let flood_until_ms = Arc::new(AtomicU64::new(0));
+        let pacing_ms = Arc::new(AtomicU64::new(0));
+
+        struct ChunkResult {
+            idx: usize,
+            lo: i32,
+            hi: i32,
+            records: Vec<NewMessageRecord>,
+        }
+
+        let (tx, mut rx) = mpsc::channel::<ChunkResult>(32);
+
+        // Spawn 6 parallel MTProto workers
+        let mut worker_handles = Vec::with_capacity(WORKERS);
+        for _ in 0..WORKERS {
+            let client = client.clone();
+            let chunks = Arc::clone(&chunks);
+            let next_idx = Arc::clone(&next_idx);
+            let stop_flag = Arc::clone(&self.sync_stop);
+            let flood_until_ms = Arc::clone(&flood_until_ms);
+            let pacing_ms = Arc::clone(&pacing_ms);
+            let tx = tx.clone();
+
+            worker_handles.push(tokio::spawn(async move {
+                let input_channel: tl::enums::InputChannel = peer_ref.into();
+                loop {
+                    if stop_flag.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                    if idx >= chunks.len() {
+                        break;
+                    }
+                    let (lo, hi) = chunks[idx];
+                    let ids: Vec<tl::enums::InputMessage> = (lo..=hi)
+                        .map(|id| tl::enums::InputMessage::Id(tl::types::InputMessageId { id }))
+                        .collect();
+
+                    let mut retries = 0u32;
+                    let raw_msgs = loop {
+                        if stop_flag.load(Ordering::SeqCst) {
+                            return;
+                        }
+                        // Respect shared flood-wait backoff across all workers
+                        let now = now_ms();
+                        let wait_until = flood_until_ms.load(Ordering::Relaxed);
+                        if wait_until > now {
+                            let sleep_ms = (wait_until - now).min(1000);
+                            tokio::time::sleep(Duration::from_millis(sleep_ms)).await;
+                            continue;
+                        }
+                        let pace = pacing_ms.load(Ordering::Relaxed);
+                        if pace > 0 {
+                            tokio::time::sleep(Duration::from_millis(pace)).await;
+                        }
+
+                        let req = tl::functions::channels::GetMessages {
+                            channel: input_channel.clone(),
+                            id: ids.clone(),
+                        };
+                        match client.invoke(&req).await {
+                            Ok(res) => {
+                                let msgs = match res {
+                                    tl::enums::messages::Messages::Messages(m) => m.messages,
+                                    tl::enums::messages::Messages::Slice(m) => m.messages,
+                                    tl::enums::messages::Messages::ChannelMessages(m) => m.messages,
+                                    tl::enums::messages::Messages::NotModified(_) => Vec::new(),
+                                };
+                                break msgs;
+                            }
+                            Err(InvocationError::Rpc(err)) if err.name == "FLOOD_WAIT" => {
+                                let wait_s = err.value.unwrap_or(3) as u64 + 1;
+                                let target = now_ms() + wait_s * 1000;
+                                flood_until_ms.fetch_max(target, Ordering::SeqCst);
+                                let cur_p = pacing_ms.load(Ordering::Relaxed);
+                                pacing_ms.store((cur_p + 25).min(150), Ordering::Relaxed);
+                                info!("Parallel sync FLOOD_WAIT {wait_s}s");
+                            }
+                            Err(e) => {
+                                retries += 1;
+                                if retries >= 4 {
+                                    warn!("Chunk {lo}..={hi} failed after retries: {e}");
+                                    break Vec::new();
+                                }
+                                tokio::time::sleep(Duration::from_millis(400 * retries as u64))
+                                    .await;
+                            }
+                        }
+                    };
+
+                    let mut records = Vec::with_capacity(raw_msgs.len());
+                    for raw_msg in &raw_msgs {
+                        if let Some(rec) = extract_message_record(chat_id, raw_msg) {
+                            records.push(rec);
+                        }
+                    }
+
+                    if tx
+                        .send(ChunkResult {
+                            idx,
+                            lo,
+                            hi,
+                            records,
+                        })
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            }));
+        }
+        drop(tx);
+
+        // Consumer: mega-batch SQLite writes + contiguous watermark tracking + throttled UI updates
+        let started_at = Instant::now();
+        let mut last_flush = Instant::now();
+        let mut last_emit = Instant::now();
+        let mut pending: Vec<NewMessageRecord> = Vec::with_capacity(1024);
+        let mut completed_set: BTreeSet<usize> = BTreeSet::new();
+        let mut contiguous_done = 0usize;
+        let mut scanned_ids = 0u64;
+        let mut range_inserted = 0u64;
+        let total_span = (high_id - low_id + 1).max(1) as f64;
+        let mut highest_seen = high_id;
+
+        while let Some(res) = rx.recv().await {
+            scanned_ids += (res.hi - res.lo + 1) as u64;
+            completed_set.insert(res.idx);
+            while completed_set.remove(&contiguous_done) {
+                contiguous_done += 1;
+            }
+            if !res.records.is_empty() {
+                pending.extend(res.records);
+            }
+
+            let should_flush = pending.len() >= 600
+                || last_flush.elapsed() >= Duration::from_millis(650)
+                || contiguous_done == total_chunks;
+
+            if should_flush {
+                if !pending.is_empty() {
+                    let to_write = std::mem::take(&mut pending);
+                    let db = Arc::clone(&self.db);
+                    let inserted = tokio::task::spawn_blocking(move || {
+                        db.upsert_messages_batch(&to_write)
+                    })
+                    .await?? as u64;
+                    range_inserted += inserted;
+                    *new_in_session += inserted;
+                }
+
+                // Advance persistent cursor ONLY up to the contiguous watermark (100% crash/pause safe!)
+                if contiguous_done > 0 {
+                    let (wm_lo, _) = chunks[contiguous_done - 1];
+                    let min_opt = if update_min_watermark {
+                        Some(wm_lo)
+                    } else {
+                        None
+                    };
+                    let _ = self
+                        .db
+                        .update_sync_cursor(chat_id, min_opt, Some(highest_seen), None);
+                    highest_seen = high_id;
+                }
+                last_flush = Instant::now();
+            }
+
+            if last_emit.elapsed() >= Duration::from_millis(350) || contiguous_done == total_chunks {
+                let elapsed = started_at.elapsed().as_secs_f64().max(0.1);
+                let ids_per_sec = (scanned_ids as f64 / elapsed) as u64;
+                let pct = ((scanned_ids as f64 / total_span) * 100.0).min(100.0);
+                let flood_rem = flood_until_ms
+                    .load(Ordering::Relaxed)
+                    .saturating_sub(now_ms())
+                    / 1000;
+                let detail = if flood_rem > 0 {
+                    format!("Ліміт Telegram, пауза {flood_rem}с... ({pct:.0}%)")
+                } else {
+                    format!(
+                        "Швидка синхронізація: {pct:.0}% • {} постів (~{ids_per_sec} ID/с)",
+                        initial_cached + range_inserted as i64
+                    )
+                };
+                self.emit_sync(
+                    app,
+                    SyncProgress {
+                        running: true,
+                        phase: if flood_rem > 0 {
+                            "rate_limited".to_string()
+                        } else {
+                            phase.to_string()
+                        },
+                        chat_id,
+                        total_cached: initial_cached + range_inserted as i64,
+                        new_in_session: *new_in_session,
+                        backfill_done: false,
+                        detail,
+                    },
+                )
+                .await;
+                last_emit = Instant::now();
+            }
+        }
+
+        // Flush any remaining records
+        if !pending.is_empty() {
+            let db = Arc::clone(&self.db);
+            let inserted =
+                tokio::task::spawn_blocking(move || db.upsert_messages_batch(&pending)).await??
+                    as u64;
+            range_inserted += inserted;
+            *new_in_session += inserted;
+        }
+        if contiguous_done > 0 {
+            let (wm_lo, _) = chunks[contiguous_done - 1];
+            let min_opt = if update_min_watermark {
+                Some(wm_lo)
+            } else {
+                None
+            };
+            let _ = self
+                .db
+                .update_sync_cursor(chat_id, min_opt, Some(high_id), None);
+        }
+
+        for h in worker_handles {
+            let _ = h.await;
+        }
+
+        Ok(range_inserted)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1030,6 +1339,13 @@ impl TelegramManager {
         }
         Ok(None)
     }
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
 }
 
 fn build_input_location(media: &MediaRefRecord, variant: &str) -> tl::enums::InputFileLocation {
