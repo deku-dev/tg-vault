@@ -85,6 +85,7 @@ export interface SearchQuery {
   sort?: "newest" | "oldest" | "popular" | "random";
   limit?: number;
   offset?: number;
+  skip_count?: boolean;
 }
 
 export interface SearchResponse {

@@ -88,6 +88,7 @@ pub struct SearchQuery {
     pub sort: Option<String>, // "newest" | "oldest" | "popular" | "random"
     pub limit: Option<i64>,
     pub offset: Option<i64>,
+    pub skip_count: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -135,6 +136,7 @@ pub struct Database {
     read_pool: Vec<Mutex<Connection>>,
     read_cursor: AtomicUsize,
     hot_tags: RwLock<HashMap<i64, HotTagCache>>,
+    hot_tags_refresh_lock: Mutex<()>,
 }
 
 fn configure_conn(conn: &Connection, cache_kb: i64) -> Result<()> {
@@ -296,6 +298,7 @@ impl Database {
             read_pool,
             read_cursor: AtomicUsize::new(0),
             hot_tags: RwLock::new(HashMap::new()),
+            hot_tags_refresh_lock: Mutex::new(()),
         })
     }
 
@@ -374,7 +377,9 @@ impl Database {
     }
 
     /// Reloads the hot-tag RAM cache WITHOUT holding the RwLock during the SQLite read.
+    /// Serialized via `hot_tags_refresh_lock` so two cold-start callers never run duplicate 60k scans!
     pub fn refresh_hot_tags(&self, chat_id: i64) -> Result<()> {
+        let _guard = self.hot_tags_refresh_lock.lock().unwrap();
         let (entries, known_tags) = self.load_hot_tags(chat_id)?;
         let mut map = self.hot_tags.write().unwrap();
         map.insert(
@@ -395,7 +400,26 @@ impl Database {
                 return Ok((Arc::clone(&cache.entries), Arc::clone(&cache.known_tags)));
             }
         }
-        self.refresh_hot_tags(chat_id)?;
+        {
+            let _guard = self.hot_tags_refresh_lock.lock().unwrap();
+            // Double-check after acquiring lock in case background warmup just finished!
+            {
+                let map = self.hot_tags.read().unwrap();
+                if let Some(cache) = map.get(&chat_id) {
+                    return Ok((Arc::clone(&cache.entries), Arc::clone(&cache.known_tags)));
+                }
+            }
+            let (entries, known_tags) = self.load_hot_tags(chat_id)?;
+            let mut map = self.hot_tags.write().unwrap();
+            map.insert(
+                chat_id,
+                HotTagCache {
+                    entries: Arc::new(entries),
+                    known_tags: Arc::new(known_tags),
+                    stale: false,
+                },
+            );
+        }
         let map = self.hot_tags.read().unwrap();
         if let Some(cache) = map.get(&chat_id) {
             return Ok((Arc::clone(&cache.entries), Arc::clone(&cache.known_tags)));
@@ -647,6 +671,77 @@ impl Database {
         Ok(())
     }
 
+    /// Updates a batch of refreshed Telegram `file_reference` tokens in one single transaction.
+    pub fn update_file_references_batch(
+        &self,
+        updates: &[(i64, i32, Vec<u8>, Option<i32>)],
+    ) -> Result<()> {
+        if updates.is_empty() {
+            return Ok(());
+        }
+        let mut conn = self.write_conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        {
+            let mut stmt = tx.prepare_cached(
+                "UPDATE messages
+                 SET photo_file_ref = ?3, photo_dc_id = COALESCE(?4, photo_dc_id)
+                 WHERE chat_id = ?1 AND msg_id = ?2",
+            )?;
+            for (chat_id, msg_id, fref, dc_id) in updates {
+                stmt.execute(params![chat_id, msg_id, fref, dc_id])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Returns up to `limit` nearby cached `msg_id`s around `center_msg_id` using `UNIQUE(chat_id, msg_id)`
+    /// so expired `file_reference` refreshes can update an entire visible screen in 1 single Telegram RPC!
+    pub fn get_neighbor_msg_ids(
+        &self,
+        chat_id: i64,
+        center_msg_id: i32,
+        limit: i64,
+    ) -> Result<Vec<i32>> {
+        let conn = self.read_conn();
+        let half = (limit / 2).max(1);
+        let mut ids: Vec<i32> = Vec::with_capacity(limit as usize);
+
+        {
+            let mut stmt = conn.prepare_cached(
+                "SELECT msg_id FROM messages
+                 WHERE chat_id = ?1 AND msg_id <= ?2
+                 ORDER BY msg_id DESC
+                 LIMIT ?3",
+            )?;
+            let rows = stmt.query_map(params![chat_id, center_msg_id, half + 5], |r| {
+                r.get::<_, i32>(0)
+            })?;
+            for r in rows.flatten() {
+                ids.push(r);
+            }
+        }
+        {
+            let mut stmt = conn.prepare_cached(
+                "SELECT msg_id FROM messages
+                 WHERE chat_id = ?1 AND msg_id > ?2
+                 ORDER BY msg_id ASC
+                 LIMIT ?3",
+            )?;
+            let rows = stmt.query_map(params![chat_id, center_msg_id, half], |r| {
+                r.get::<_, i32>(0)
+            })?;
+            for r in rows.flatten() {
+                ids.push(r);
+            }
+        }
+        if !ids.contains(&center_msg_id) {
+            ids.push(center_msg_id);
+        }
+        ids.truncate(limit as usize);
+        Ok(ids)
+    }
+
     pub fn get_media_ref(&self, chat_id: i64, msg_id: i32) -> Result<Option<MediaRefRecord>> {
         let conn = self.read_conn();
         let row = conn
@@ -728,7 +823,10 @@ impl Database {
 
         let conn = self.read_conn();
 
-        let mut where_clauses: Vec<String> = vec!["m.chat_id = ?".to_string(), "m.has_photo = 1".to_string()];
+        // All rows in `messages` already have `has_photo = 1` (enforced on insert).
+        // Omitting `m.has_photo = 1` allows SQLite to use covering index `UNIQUE(chat_id, msg_id)`
+        // instead of scanning 100+ MB of full table rows on cold flash!
+        let mut where_clauses: Vec<String> = vec!["m.chat_id = ?".to_string()];
         let mut bind_values: Vec<rusqlite::types::Value> = vec![req.chat_id.into()];
 
         let mut positive_fts_terms: Vec<String> = Vec::new();
@@ -841,13 +939,13 @@ impl Database {
             bind_values.push(tag.into());
         }
 
-        // Single indexed NOT IN subquery combining excluded tags & global blacklist!
+        // Correlated NOT EXISTS uses PRIMARY KEY (chat_id, msg_id, kind, tag) for just the
+        // returned rows (~0.5ms for 24 cards) instead of materializing all blocked IDs DB-wide!
         if !neg_exact_tags.is_empty() {
             let placeholders = vec!["?"; neg_exact_tags.len()].join(", ");
             where_clauses.push(format!(
-                "m.msg_id NOT IN (SELECT mt.msg_id FROM message_tags mt WHERE mt.chat_id = ? AND mt.tag IN ({placeholders}))"
+                "NOT EXISTS (SELECT 1 FROM message_tags mt WHERE mt.chat_id = m.chat_id AND mt.msg_id = m.msg_id AND mt.tag IN ({placeholders}))"
             ));
-            bind_values.push(req.chat_id.into());
             for nt in neg_exact_tags {
                 bind_values.push(nt.into());
             }
@@ -872,38 +970,39 @@ impl Database {
             where_clauses.push("m.is_favorite = 1".to_string());
         }
 
-        let is_unfiltered = where_clauses.len() == 2;
+        let is_unfiltered = where_clauses.len() == 1;
         let where_sql = where_clauses.join(" AND ");
 
-        // Only run count on first page; cap filtered counts at 5,001 to eliminate slow full-table scans!
-        let (total_opt, total_capped): (Option<i64>, bool) = if offset == 0 {
-            if is_unfiltered {
-                let count_sql = format!("SELECT COUNT(*) FROM messages m WHERE {where_sql}");
-                let total: i64 = conn.query_row(
-                    &count_sql,
-                    rusqlite::params_from_iter(bind_values.iter()),
-                    |r| r.get(0),
-                )?;
-                (Some(total), false)
-            } else {
-                let count_sql = format!(
-                    "SELECT COUNT(*) FROM (SELECT 1 FROM messages m WHERE {where_sql} LIMIT {})",
-                    COUNT_CAP + 1
-                );
-                let raw_total: i64 = conn.query_row(
-                    &count_sql,
-                    rusqlite::params_from_iter(bind_values.iter()),
-                    |r| r.get(0),
-                )?;
-                if raw_total > COUNT_CAP {
-                    (Some(COUNT_CAP), true)
+        // Skip count completely on fast boot paint (`skip_count: true`) or infinite scroll (`offset > 0`).
+        let (total_opt, total_capped): (Option<i64>, bool) =
+            if offset == 0 && !req.skip_count.unwrap_or(false) {
+                if is_unfiltered {
+                    let count_sql = format!("SELECT COUNT(*) FROM messages m WHERE {where_sql}");
+                    let total: i64 = conn.query_row(
+                        &count_sql,
+                        rusqlite::params_from_iter(bind_values.iter()),
+                        |r| r.get(0),
+                    )?;
+                    (Some(total), false)
                 } else {
-                    (Some(raw_total), false)
+                    let count_sql = format!(
+                        "SELECT COUNT(*) FROM (SELECT 1 FROM messages m WHERE {where_sql} LIMIT {})",
+                        COUNT_CAP + 1
+                    );
+                    let raw_total: i64 = conn.query_row(
+                        &count_sql,
+                        rusqlite::params_from_iter(bind_values.iter()),
+                        |r| r.get(0),
+                    )?;
+                    if raw_total > COUNT_CAP {
+                        (Some(COUNT_CAP), true)
+                    } else {
+                        (Some(raw_total), false)
+                    }
                 }
-            }
-        } else {
-            (None, false)
-        };
+            } else {
+                (None, false)
+            };
 
         let order_sql = match req.sort.as_deref().unwrap_or("newest") {
             "oldest" => "m.msg_id ASC",
@@ -1380,13 +1479,14 @@ mod tests {
                 sort: Some("popular".into()),
                 limit: Some(20),
                 offset: Some(0),
+                skip_count: None,
             })
             .unwrap();
         assert_eq!(res.total, 1);
         assert!(!res.total_capped);
         assert_eq!(res.items[0].msg_id, 1);
 
-        // Structured include_tags / exclude_tags
+        // Structured include_tags / exclude_tags + skip_count fast path
         let res_inc_exc = db
             .search_messages(&SearchQuery {
                 chat_id: -100123456,
@@ -1401,12 +1501,13 @@ mod tests {
                 sort: None,
                 limit: Some(20),
                 offset: Some(0),
+                skip_count: Some(true),
             })
             .unwrap();
-        assert_eq!(res_inc_exc.total, 1);
+        assert_eq!(res_inc_exc.items.len(), 1);
         assert_eq!(res_inc_exc.items[0].msg_id, 1);
 
-        // Global blocked_tags filter
+        // Global blocked_tags filter (NOT EXISTS path)
         let res_blocked = db
             .search_messages(&SearchQuery {
                 chat_id: -100123456,
@@ -1421,6 +1522,7 @@ mod tests {
                 sort: None,
                 limit: Some(20),
                 offset: Some(0),
+                skip_count: None,
             })
             .unwrap();
         assert_eq!(res_blocked.total, 1);
@@ -1441,10 +1543,20 @@ mod tests {
                 sort: None,
                 limit: Some(20),
                 offset: Some(0),
+                skip_count: None,
             })
             .unwrap();
         assert_eq!(res2.total, 1);
         assert_eq!(res2.items[0].msg_id, 2);
+
+        // Neighbor lookup & batch file_reference update
+        let neighbors = db.get_neighbor_msg_ids(-100123456, 2, 10).unwrap();
+        assert!(neighbors.contains(&1) && neighbors.contains(&2));
+        db.update_file_references_batch(&[(-100123456, 1, vec![9, 8, 7], Some(4))])
+            .unwrap();
+        let updated_ref = db.get_media_ref(-100123456, 1).unwrap().unwrap();
+        assert_eq!(updated_ref.file_ref, vec![9, 8, 7]);
+        assert_eq!(updated_ref.dc_id, 4);
 
         // Autocomplete counts & 3-tier matching
         let tags = db.get_top_tags(-100123456, Some("hashtag"), Some("neko"), 10).unwrap();

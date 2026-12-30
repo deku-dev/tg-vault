@@ -627,6 +627,9 @@ pub fn run() {
 
             let db_for_idx = Arc::clone(&db);
             tauri::async_runtime::spawn_blocking(move || {
+                // Give the initial card query & cached thumbnail reads 100% uncontested flash I/O
+                // during the first 700ms of cold startup before warming the 60k-tag cache & indexes.
+                std::thread::sleep(std::time::Duration::from_millis(700));
                 db_for_idx.ensure_background_indexes_and_warm(initial_chat_id);
             });
 

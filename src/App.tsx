@@ -93,14 +93,28 @@ function renderHighlightedTag(tag: string, kind: string, query: string): React.R
 const ArtCard: React.FC<{
   item: CardItem;
   gridCols: GridCols;
+  priority?: boolean;
   onOpen: () => void;
   onToggleFavorite: (e: React.MouseEvent) => void;
-}> = React.memo(({ item, gridCols, onOpen, onToggleFavorite }) => {
+}> = React.memo(({ item, gridCols, priority = false, onOpen, onToggleFavorite }) => {
   const [loaded, setLoaded] = useState(false);
+  const [retryCount, setRetryCount] = useState(0);
+  const retryTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (retryTimerRef.current !== null) {
+        window.clearTimeout(retryTimerRef.current);
+      }
+    };
+  }, []);
+
   const visibleTags = item.hashtags
     .filter((h) => h !== item.aspect_ratio)
     .slice(0, gridCols === 1 ? 4 : 2);
   const aspectStyle = computeAspectRatio(item, gridCols);
+  const baseThumbUrl = cardImageUrl(item.chat_id, item.msg_id, "thumb");
+  const thumbSrc = retryCount > 0 ? `${baseThumbUrl}?r=${retryCount}` : baseThumbUrl;
 
   return (
     <div className="art-card" onClick={onOpen} role="button" tabIndex={0}>
@@ -117,12 +131,24 @@ const ArtCard: React.FC<{
           />
         )}
         <img
-          src={cardImageUrl(item.chat_id, item.msg_id, "thumb")}
+          src={thumbSrc}
           alt=""
-          loading="lazy"
+          loading={priority ? "eager" : "lazy"}
+          fetchPriority={priority ? "high" : "auto"}
           decoding="async"
           className={`art-thumb ${loaded ? "loaded" : ""}`}
           onLoad={() => setLoaded(true)}
+          onError={() => {
+            if (retryCount < 2) {
+              const delay = retryCount === 0 ? 900 : 2000;
+              if (retryTimerRef.current !== null) {
+                window.clearTimeout(retryTimerRef.current);
+              }
+              retryTimerRef.current = window.setTimeout(() => {
+                setRetryCount((c) => c + 1);
+              }, delay);
+            }
+          }}
         />
 
         <div className="card-badges-top">
@@ -335,6 +361,7 @@ export default function App() {
   const lastCatalogRefreshRef = useRef(0);
   const searchReqRef = useRef(0);
   const acReqRef = useRef(0);
+  const paintedChatRef = useRef<number | null>(null);
 
   const showToast = useCallback((msg: string) => {
     setToast(msg);
@@ -358,42 +385,55 @@ export default function App() {
     });
   };
 
-  // Instant local-first boot
+  // Zero-wait local-first boot: NEVER block first paint on SQLite COUNT(*) or Telegram network!
   useEffect(() => {
+    let syncStartTimer: number | null = null;
     (async () => {
       try {
-        const [cfg, localAuth, syncSt] = await Promise.all([
+        const [cfg, localAuth] = await Promise.all([
           api.getConfig(),
           api.authStatus(true),
-          api.getSyncStatus(),
         ]);
         setConfig(cfg);
         setAuth(localAuth);
-        setSync(syncSt);
         setBooting(false);
 
+        // Fetch cached post counts in background after UI & first cards are already painting
+        api
+          .getSyncStatus()
+          .then(setSync)
+          .catch(() => {});
+
+        // Verify live session & stagger auto-sync by 1.8s so first screen thumbnails get 100% bandwidth
         api
           .authStatus(false)
           .then((liveAuth) => {
             setAuth(liveAuth);
             if (liveAuth.authorized && cfg.selected_chat && cfg.auto_sync_on_start) {
-              api.startSync(true).catch(() => {});
+              syncStartTimer = window.setTimeout(() => {
+                api.startSync(true).catch(() => {});
+              }, 1800);
             }
           })
           .catch(() => {});
 
         if (cfg.auto_check_updates) {
-          api
-            .checkForUpdates()
-            .then((u) => {
-              if (u.update_available) setAvailableUpdate(u);
-            })
-            .catch(() => {});
+          window.setTimeout(() => {
+            api
+              .checkForUpdates()
+              .then((u) => {
+                if (u.update_available) setAvailableUpdate(u);
+              })
+              .catch(() => {});
+          }, 2500);
         }
       } finally {
         setBooting(false);
       }
     })();
+    return () => {
+      if (syncStartTimer !== null) window.clearTimeout(syncStartTimer);
+    };
   }, []);
 
   const chatId = config?.selected_chat?.id ?? null;
@@ -406,10 +446,13 @@ export default function App() {
       .catch(() => {});
   }, []);
 
+  // Defer 3,500-tag catalog preload by 850ms so cold startup dedicates 100% flash I/O to first cards!
   useEffect(() => {
-    if (chatId) {
+    if (!chatId) return;
+    const t = window.setTimeout(() => {
       refreshCatalog(chatId);
-    }
+    }, 850);
+    return () => window.clearTimeout(t);
   }, [chatId, refreshCatalog]);
 
   const tagKindsMap = useMemo(() => {
@@ -531,6 +574,16 @@ export default function App() {
       if (!chatId) return;
       const reqId = ++searchReqRef.current;
       const nextOffset = reset ? 0 : offsetRef.current;
+      const isFirstBootPaint =
+        reset &&
+        paintedChatRef.current !== chatId &&
+        !committedQuery.trim() &&
+        includeTags.length === 0 &&
+        excludeTags.length === 0 &&
+        !aspectRatio &&
+        !authorFilter &&
+        !favoritesOnly;
+
       setLoadingCards(true);
       try {
         const res = await api.searchCards({
@@ -544,12 +597,19 @@ export default function App() {
           sort,
           limit: gridCols === 3 ? 36 : 24,
           offset: nextOffset,
+          skip_count: isFirstBootPaint ? true : undefined,
         });
         if (reqId !== searchReqRef.current) return;
         if (reset) {
+          paintedChatRef.current = chatId;
           setItems(res.items);
-          setTotal(res.total);
-          setTotalCapped(Boolean(res.total_capped));
+          if (!isFirstBootPaint) {
+            setTotal(res.total);
+            setTotalCapped(Boolean(res.total_capped));
+          } else {
+            setTotal(0);
+            setTotalCapped(false);
+          }
           offsetRef.current = res.items.length;
         } else {
           setItems((prev) => {
@@ -603,8 +663,9 @@ export default function App() {
         const now = Date.now();
         if (progress.chat_id !== chatId) return;
 
+        const finishedWithNew = !progress.running && progress.new_in_session > 0;
         if (
-          !progress.running ||
+          finishedWithNew ||
           (itemsCountRef.current === 0 &&
             progress.total_cached > 0 &&
             now - lastSyncRefreshRef.current > 900)
@@ -612,7 +673,7 @@ export default function App() {
           lastSyncRefreshRef.current = now;
           fetchCards(true);
           refreshCatalog(chatId);
-        } else if (now - lastCatalogRefreshRef.current > 12000) {
+        } else if (now - lastCatalogRefreshRef.current > 12000 && progress.new_in_session > 0) {
           refreshCatalog(chatId);
         }
       })
@@ -852,7 +913,12 @@ export default function App() {
                 className="search-input"
                 placeholder="Тег, #модель, -виключити, автор..."
                 value={searchText}
-                onFocus={() => setShowSuggestions(true)}
+                onFocus={() => {
+                  setShowSuggestions(true);
+                  if (chatId && catalogTags.length === 0) {
+                    refreshCatalog(chatId);
+                  }
+                }}
                 onBlur={() => setTimeout(() => setShowSuggestions(false), 180)}
                 onKeyDown={(e) => {
                   if (e.key === "Enter") {
@@ -1099,10 +1165,10 @@ export default function App() {
         <span>
           {favoritesOnly ? "Обране: " : "Знайдено: "}
           <b style={{ color: "var(--text)" }}>
-            {total.toLocaleString()}
+            {(total > 0 ? total : sync.total_cached).toLocaleString()}
             {totalCapped ? "+" : ""}
           </b>
-          {sync.total_cached > 0 && !totalCapped && total !== sync.total_cached
+          {sync.total_cached > 0 && total > 0 && !totalCapped && total !== sync.total_cached
             ? ` із ${sync.total_cached.toLocaleString()}`
             : ""}
         </span>
@@ -1153,6 +1219,7 @@ export default function App() {
               key={`${item.chat_id}-${item.msg_id}`}
               item={item}
               gridCols={gridCols}
+              priority={idx < 8}
               onOpen={() => openDetail(idx)}
               onToggleFavorite={(e) => {
                 e.stopPropagation();
