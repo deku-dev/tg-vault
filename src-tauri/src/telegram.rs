@@ -487,9 +487,16 @@ impl TelegramManager {
             &chat.title,
             chat.username.as_deref(),
         )?;
+        let selected_id = chat.id;
         let mut cfg = self.config.write().await;
         cfg.selected_chat = Some(chat);
         cfg.save(&self.data_dir)?;
+        drop(cfg);
+
+        let db_warm = Arc::clone(&self.db);
+        tokio::task::spawn_blocking(move || {
+            let _ = db_warm.refresh_hot_tags(selected_id);
+        });
         Ok(())
     }
 
@@ -774,6 +781,7 @@ impl TelegramManager {
                 let mut pending_min: Option<i32> = None;
                 let mut pending_max: Option<i32> = None;
                 let mut last_flush = Instant::now();
+                let mut last_tag_refresh = Instant::now();
 
                 while let Some(wb) = rx.recv().await {
                     buf.extend(wb.records);
@@ -801,6 +809,16 @@ impl TelegramManager {
                                 None,
                             );
                         }
+                        db_writer.invalidate_tag_cache(chat.id);
+                        if last_tag_refresh.elapsed() >= Duration::from_secs(6) {
+                            let db_tags = Arc::clone(&db_writer);
+                            let cid = chat.id;
+                            let _ = tokio::task::spawn_blocking(move || {
+                                let _ = db_tags.refresh_hot_tags(cid);
+                            })
+                            .await;
+                            last_tag_refresh = Instant::now();
+                        }
                         last_flush = Instant::now();
                     }
                 }
@@ -817,6 +835,12 @@ impl TelegramManager {
                 if pending_min.is_some() || pending_max.is_some() {
                     let _ = db_writer.update_sync_cursor(chat.id, pending_min, pending_max, None);
                 }
+                let db_tags = Arc::clone(&db_writer);
+                let cid = chat.id;
+                let _ = tokio::task::spawn_blocking(move || {
+                    let _ = db_tags.refresh_hot_tags(cid);
+                })
+                .await;
             });
 
             // Adaptive AIMD pacing: maximizes photos/minute while staying just below FLOOD_WAIT

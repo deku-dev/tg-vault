@@ -1,13 +1,19 @@
-import React, { useCallback, useEffect, useRef, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Ban,
   CloudDownload,
+  Compass,
   Flame,
+  Grid2x2,
+  Grid3x3,
   Hash,
   Heart,
+  LayoutGrid,
   Loader2,
+  Minus,
   Pause,
   RefreshCw,
+  Rows2,
   Search,
   Settings,
   SlidersHorizontal,
@@ -18,6 +24,12 @@ import { CardDetailModal } from "./components/CardDetailModal";
 import { ChannelPicker } from "./components/ChannelPicker";
 import { LoginScreen } from "./components/LoginScreen";
 import { SettingsModal } from "./components/SettingsModal";
+import {
+  formatTagName,
+  kindBadgeLabel,
+  matchTagsLocal,
+  TagsExplorerSheet,
+} from "./components/TagsExplorerSheet";
 import type {
   AppConfig,
   AuthStatus,
@@ -29,26 +41,72 @@ import type {
 } from "./types";
 
 const RATIOS = ["2x3", "16x9", "1x1", "3x4", "9x16", "3x2"];
+const GRID_STORAGE_KEY = "tgvault_grid_cols";
+
+type GridCols = 2 | 3 | 1;
+
+function loadGridCols(): GridCols {
+  try {
+    const raw = localStorage.getItem(GRID_STORAGE_KEY);
+    if (raw === "3") return 3;
+    if (raw === "1") return 1;
+  } catch {
+    // ignore
+  }
+  return 2;
+}
+
+function computeAspectRatio(item: CardItem, gridCols: GridCols): string {
+  if (gridCols === 3) return "3 / 4";
+  if (item.photo_width && item.photo_height && item.photo_height > 0) {
+    const raw = item.photo_width / item.photo_height;
+    const clamped = gridCols === 1 ? Math.max(0.56, Math.min(1.9, raw)) : Math.max(0.62, Math.min(1.55, raw));
+    return `${clamped.toFixed(3)} / 1`;
+  }
+  if (
+    item.aspect_ratio === "16x9" ||
+    item.aspect_ratio === "3x2" ||
+    item.aspect_ratio === "4x3"
+  ) {
+    return "16 / 10";
+  }
+  if (item.aspect_ratio === "1x1") return "1 / 1";
+  return "2 / 3";
+}
+
+function renderHighlightedTag(tag: string, kind: string, query: string): React.ReactNode {
+  const full = formatTagName(tag, kind);
+  const q = query.trim().replace(/^[@#]+/, "").toLowerCase();
+  if (!q) return full;
+  const idx = full.toLowerCase().indexOf(q);
+  if (idx < 0) return full;
+  return (
+    <>
+      {full.slice(0, idx)}
+      <span className="ac-match">{full.slice(idx, idx + q.length)}</span>
+      {full.slice(idx + q.length)}
+    </>
+  );
+}
 
 const ArtCard: React.FC<{
   item: CardItem;
+  gridCols: GridCols;
   onOpen: () => void;
   onToggleFavorite: (e: React.MouseEvent) => void;
-}> = React.memo(({ item, onOpen, onToggleFavorite }) => {
+}> = React.memo(({ item, gridCols, onOpen, onToggleFavorite }) => {
   const [loaded, setLoaded] = useState(false);
-  const isLandscape =
-    item.aspect_ratio === "16x9" ||
-    item.aspect_ratio === "3x2" ||
-    item.aspect_ratio === "4x3" ||
-    (item.photo_width !== null &&
-      item.photo_height !== null &&
-      item.photo_width > item.photo_height * 1.15);
-
-  const visibleTags = item.hashtags.filter((h) => h !== item.aspect_ratio).slice(0, 3);
+  const visibleTags = item.hashtags
+    .filter((h) => h !== item.aspect_ratio)
+    .slice(0, gridCols === 1 ? 4 : 2);
+  const aspectStyle = computeAspectRatio(item, gridCols);
 
   return (
     <div className="art-card" onClick={onOpen} role="button" tabIndex={0}>
-      <div className={`art-media-box ${isLandscape ? "landscape" : ""}`}>
+      <div
+        className={`art-media-box ${loaded || item.stripped_preview_b64 ? "is-loaded" : ""}`}
+        style={{ aspectRatio: aspectStyle }}
+      >
         {item.stripped_preview_b64 && (
           <img
             src={item.stripped_preview_b64}
@@ -65,45 +123,67 @@ const ArtCard: React.FC<{
           className={`art-thumb ${loaded ? "loaded" : ""}`}
           onLoad={() => setLoaded(true)}
         />
+
         <div className="card-badges-top">
-          {item.aspect_ratio ? <span className="ratio-badge">{item.aspect_ratio}</span> : <span />}
+          {gridCols !== 3 && item.aspect_ratio ? (
+            <span className="ratio-badge">{item.aspect_ratio}</span>
+          ) : (
+            <span />
+          )}
           <button
             className={`card-fav-btn ${item.is_favorite ? "is-fav" : ""}`}
             onClick={onToggleFavorite}
             aria-label="Обране"
+            style={gridCols === 3 ? { width: 26, height: 26 } : undefined}
           >
-            <Heart size={14} fill={item.is_favorite ? "#ec4899" : "none"} />
+            <Heart
+              size={gridCols === 3 ? 12 : 14}
+              fill={item.is_favorite ? "#f43f5e" : "none"}
+            />
           </button>
         </div>
-      </div>
 
-      <div className="card-body">
-        {visibleTags.length > 0 && (
-          <div className="card-tags-row">
-            {visibleTags.map((t) => (
-              <span key={t} className="mini-tag">
-                #{t}
+        {(item.author || item.reactions_count > 0) && (
+          <div className="card-scrim-bottom">
+            <span className="card-author">
+              {gridCols === 3 ? "" : item.author ? `🎨 ${item.author}` : ""}
+            </span>
+            {item.reactions_count > 0 && (
+              <span className="card-reactions">
+                <Flame size={11} />
+                {item.reactions_count}
               </span>
-            ))}
+            )}
           </div>
         )}
+      </div>
 
-        {item.prompt_raw && (
-          <div className="card-prompt-preview">{item.prompt_raw}</div>
-        )}
-
-        <div className="card-footer-row">
-          <span className="card-author">
-            {item.author ? `🎨 ${item.author}` : `#${item.msg_id}`}
-          </span>
-          {item.reactions_count > 0 && (
-            <span className="card-reactions">
-              <Flame size={12} />
-              {item.reactions_count}
+      {gridCols === 2 && visibleTags.length > 0 && (
+        <div className="card-compact-footer">
+          {visibleTags.map((t) => (
+            <span key={t} className="mini-tag">
+              #{t}
             </span>
+          ))}
+        </div>
+      )}
+
+      {gridCols === 1 && (visibleTags.length > 0 || item.prompt_raw) && (
+        <div className="card-feed-body">
+          {visibleTags.length > 0 && (
+            <div className="tags-cloud" style={{ gap: 5 }}>
+              {visibleTags.map((t) => (
+                <span key={t} className="mini-tag" style={{ fontSize: 11 }}>
+                  #{t}
+                </span>
+              ))}
+            </div>
+          )}
+          {item.prompt_raw && (
+            <div className="card-prompt-preview">{item.prompt_raw}</div>
           )}
         </div>
-      </div>
+      )}
     </div>
   );
 });
@@ -114,6 +194,8 @@ export default function App() {
   const [auth, setAuth] = useState<AuthStatus | null>(null);
   const [pickingChannel, setPickingChannel] = useState(false);
   const [showSettings, setShowSettings] = useState(false);
+  const [showTagsExplorer, setShowTagsExplorer] = useState(false);
+  const [gridCols, setGridCols] = useState<GridCols>(loadGridCols);
 
   // Sync state
   const [sync, setSync] = useState<SyncProgress>({
@@ -126,24 +208,26 @@ export default function App() {
     detail: "",
   });
 
-  // Search & filters
+  // Search & structured tag pills
   const [searchText, setSearchText] = useState("");
-  const [debouncedQuery, setDebouncedQuery] = useState("");
-  const [selectedHashtags, setSelectedHashtags] = useState<string[]>([]);
+  const [committedQuery, setCommittedQuery] = useState("");
+  const [includeTags, setIncludeTags] = useState<string[]>([]);
+  const [excludeTags, setExcludeTags] = useState<string[]>([]);
   const [aspectRatio, setAspectRatio] = useState<string>("");
   const [authorFilter, setAuthorFilter] = useState<string>("");
   const [favoritesOnly, setFavoritesOnly] = useState(false);
   const [sort, setSort] = useState<"newest" | "oldest" | "popular" | "random">("newest");
   const [showExtraFilters, setShowExtraFilters] = useState(false);
 
-  // Autocomplete & Top Tags
-  const [topHashtags, setTopHashtags] = useState<TagStat[]>([]);
-  const [suggestions, setSuggestions] = useState<TagStat[]>([]);
+  // Preloaded 3,500-tag catalog in JS RAM for 0ms autocomplete!
+  const [catalogTags, setCatalogTags] = useState<TagStat[]>([]);
+  const [remoteSuggestions, setRemoteSuggestions] = useState<TagStat[]>([]);
   const [showSuggestions, setShowSuggestions] = useState(false);
 
   // Results & pagination
   const [items, setItems] = useState<CardItem[]>([]);
   const [total, setTotal] = useState(0);
+  const [totalCapped, setTotalCapped] = useState(false);
   const [hasMore, setHasMore] = useState(false);
   const [loadingCards, setLoadingCards] = useState(false);
   const [detailIndex, setDetailIndex] = useState<number | null>(null);
@@ -152,20 +236,31 @@ export default function App() {
   const overlayRef = useRef({
     detail: false,
     settings: false,
+    tags: false,
     channel: false,
     hasChat: false,
   });
   overlayRef.current = {
     detail: detailIndex !== null,
     settings: showSettings,
+    tags: showTagsExplorer,
     channel: pickingChannel,
     hasChat: Boolean(config?.selected_chat),
   };
 
   const openSettings = useCallback(() => {
+    setShowTagsExplorer(false);
     setShowSettings(true);
     if (window.location.hash !== "#settings") {
       window.history.pushState({ overlay: "settings" }, "", "#settings");
+    }
+  }, []);
+
+  const openTagsExplorer = useCallback(() => {
+    setShowSettings(false);
+    setShowTagsExplorer(true);
+    if (window.location.hash !== "#tags") {
+      window.history.pushState({ overlay: "tags" }, "", "#tags");
     }
   }, []);
 
@@ -177,6 +272,8 @@ export default function App() {
   }, []);
 
   const openChannelPicker = useCallback(() => {
+    setShowSettings(false);
+    setShowTagsExplorer(false);
     setPickingChannel(true);
     if (window.location.hash !== "#channels") {
       window.history.pushState({ overlay: "channels" }, "", "#channels");
@@ -195,15 +292,10 @@ export default function App() {
     const onPopState = () => {
       const hash = window.location.hash;
       const cur = overlayRef.current;
-      if (cur.detail && hash !== "#detail") {
-        setDetailIndex(null);
-      }
-      if (cur.settings && hash !== "#settings") {
-        setShowSettings(false);
-      }
-      if (cur.channel && cur.hasChat && hash !== "#channels") {
-        setPickingChannel(false);
-      }
+      if (cur.detail && hash !== "#detail") setDetailIndex(null);
+      if (cur.settings && hash !== "#settings") setShowSettings(false);
+      if (cur.tags && hash !== "#tags") setShowTagsExplorer(false);
+      if (cur.channel && cur.hasChat && hash !== "#channels") setPickingChannel(false);
     };
     window.addEventListener("popstate", onPopState);
     return () => window.removeEventListener("popstate", onPopState);
@@ -216,6 +308,9 @@ export default function App() {
   const loadMoreRef = useRef<HTMLDivElement | null>(null);
   const offsetRef = useRef(0);
   const lastSyncRefreshRef = useRef(0);
+  const lastCatalogRefreshRef = useRef(0);
+  const searchReqRef = useRef(0);
+  const acReqRef = useRef(0);
 
   const showToast = useCallback((msg: string) => {
     setToast(msg);
@@ -227,7 +322,19 @@ export default function App() {
     return () => clearTimeout(t);
   }, [toast]);
 
-  // Instant local-first boot (opens cached gallery in <200ms without waiting for Telegram network)
+  const cycleGridCols = () => {
+    setGridCols((prev) => {
+      const next: GridCols = prev === 2 ? 3 : prev === 3 ? 1 : 2;
+      try {
+        localStorage.setItem(GRID_STORAGE_KEY, String(next));
+      } catch {
+        // ignore
+      }
+      return next;
+    });
+  };
+
+  // Instant local-first boot
   useEffect(() => {
     (async () => {
       try {
@@ -241,7 +348,6 @@ export default function App() {
         setSync(syncSt);
         setBooting(false);
 
-        // Verify live Telegram session & profile in background
         api
           .authStatus(false)
           .then((liveAuth) => {
@@ -266,38 +372,160 @@ export default function App() {
     })();
   }, []);
 
-  // Debounce full-gallery search slightly so typing to pick an autocomplete tag stays silky smooth
+  const chatId = config?.selected_chat?.id ?? null;
+
+  const refreshCatalog = useCallback((cid: number) => {
+    lastCatalogRefreshRef.current = Date.now();
+    api
+      .getTopTags(cid, "all", undefined, 3500)
+      .then((list) => setCatalogTags(list))
+      .catch(() => {});
+  }, []);
+
   useEffect(() => {
-    const t = setTimeout(() => setDebouncedQuery(searchText), 380);
-    return () => clearTimeout(t);
+    if (chatId) {
+      refreshCatalog(chatId);
+    }
+  }, [chatId, refreshCatalog]);
+
+  const tagKindsMap = useMemo(() => {
+    const map = new Map<string, string>();
+    for (let i = 0; i < catalogTags.length; i++) {
+      const t = catalogTags[i];
+      if (!map.has(t.tag)) map.set(t.tag, t.kind);
+    }
+    return map;
+  }, [catalogTags]);
+
+  const topHashtags = useMemo(() => {
+    const out: TagStat[] = [];
+    for (let i = 0; i < catalogTags.length && out.length < 18; i++) {
+      if (catalogTags[i].kind === "hashtag") out.push(catalogTags[i]);
+    }
+    return out;
+  }, [catalogTags]);
+
+  // Parse active typing token for 0ms autocomplete
+  const activeToken = useMemo(() => {
+    const parts = searchText.split(/\s+/);
+    const rawLast = parts[parts.length - 1] ?? "";
+    const isNeg = rawLast.startsWith("-");
+    const withoutNeg = isNeg ? rawLast.slice(1) : rawLast;
+    const isHash = withoutNeg.startsWith("#");
+    const clean = withoutNeg.replace(/^[@#]+/, "");
+    return { rawLast, isNeg, isHash, clean, kind: isHash ? "hashtag" : "all" };
   }, [searchText]);
 
-  const chatId = config?.selected_chat?.id ?? null;
+  const blockedSet = useMemo(
+    () =>
+      new Set(
+        config?.blocklist_enabled && config?.blocked_tags ? config.blocked_tags : []
+      ),
+    [config?.blocklist_enabled, config?.blocked_tags]
+  );
+
+  // Instant 0ms local tag matching directly inside the keystroke frame!
+  const localSuggestions = useMemo(() => {
+    if (!showSuggestions) return [];
+    const { isHash, clean, kind } = activeToken;
+    if ((!isHash && clean.length < 1) || (isHash && clean.length < 1)) {
+      // Show top popular hashtags when input is focused & empty with '#' or show empty
+      if (isHash) {
+        return topHashtags.slice(0, 12);
+      }
+      return [];
+    }
+    if (!isHash && clean.length < 2) return [];
+    const skip = new Set<string>([...includeTags, ...excludeTags, ...blockedSet]);
+    return matchTagsLocal(catalogTags, clean, kind, 14, skip);
+  }, [showSuggestions, activeToken, catalogTags, includeTags, excludeTags, blockedSet, topHashtags]);
+
+  // Async supplement from Rust 60k-tag RAM cache ONLY when local top 3.5k has < 10 hits
+  useEffect(() => {
+    if (!chatId || !showSuggestions) {
+      setRemoteSuggestions([]);
+      return;
+    }
+    const { clean, isHash, kind } = activeToken;
+    if ((!isHash && clean.length < 2) || (isHash && clean.length < 1) || localSuggestions.length >= 10) {
+      setRemoteSuggestions([]);
+      return;
+    }
+    const reqId = ++acReqRef.current;
+    const timer = setTimeout(() => {
+      api
+        .getTopTags(chatId, kind, clean, 16)
+        .then((res) => {
+          if (acReqRef.current === reqId) setRemoteSuggestions(res);
+        })
+        .catch(() => {});
+    }, 25);
+    return () => clearTimeout(timer);
+  }, [chatId, showSuggestions, activeToken, localSuggestions.length]);
+
+  const suggestions = useMemo(() => {
+    if (remoteSuggestions.length === 0) return localSuggestions;
+    const skip = new Set<string>([...includeTags, ...excludeTags, ...blockedSet]);
+    const seen = new Set(localSuggestions.map((x) => `${x.kind}:${x.tag}`));
+    const merged = [...localSuggestions];
+    for (const r of remoteSuggestions) {
+      if (skip.has(r.tag)) continue;
+      const key = `${r.kind}:${r.tag}`;
+      if (!seen.has(key)) {
+        seen.add(key);
+        merged.push(r);
+      }
+    }
+    return merged.slice(0, 16);
+  }, [localSuggestions, remoteSuggestions, includeTags, excludeTags, blockedSet]);
+
+  // Clear committedQuery immediately when input is emptied.
+  // Never fire gallery FTS5 search while the user is browsing live autocomplete suggestions!
+  useEffect(() => {
+    const trimmed = searchText.trim();
+    if (trimmed === "" && committedQuery !== "") {
+      setCommittedQuery("");
+      return;
+    }
+    if (showSuggestions && suggestions.length > 0) return;
+    if (trimmed.length < 3) return;
+    const t = setTimeout(() => {
+      setCommittedQuery(trimmed);
+    }, 700);
+    return () => clearTimeout(t);
+  }, [searchText, committedQuery, showSuggestions, suggestions.length]);
+
   const blockedKey =
     config?.blocklist_enabled && config?.blocked_tags?.length
       ? config.blocked_tags.join("|")
       : "";
+  const includeKey = includeTags.join("|");
+  const excludeKey = excludeTags.join("|");
 
   const fetchCards = useCallback(
     async (reset: boolean) => {
       if (!chatId) return;
+      const reqId = ++searchReqRef.current;
       const nextOffset = reset ? 0 : offsetRef.current;
       setLoadingCards(true);
       try {
         const res = await api.searchCards({
           chat_id: chatId,
-          query: debouncedQuery.trim() || undefined,
-          hashtags: selectedHashtags.length > 0 ? selectedHashtags : undefined,
+          query: committedQuery.trim() || undefined,
+          include_tags: includeTags.length > 0 ? includeTags : undefined,
+          exclude_tags: excludeTags.length > 0 ? excludeTags : undefined,
           aspect_ratio: aspectRatio || undefined,
           author: authorFilter || undefined,
           favorites_only: favoritesOnly || undefined,
           sort,
-          limit: 24,
+          limit: gridCols === 3 ? 36 : 24,
           offset: nextOffset,
         });
+        if (reqId !== searchReqRef.current) return;
         if (reset) {
           setItems(res.items);
           setTotal(res.total);
+          setTotalCapped(Boolean(res.total_capped));
           offsetRef.current = res.items.length;
         } else {
           setItems((prev) => {
@@ -314,27 +542,35 @@ export default function App() {
       } catch (err) {
         console.error(err);
       } finally {
-        setLoadingCards(false);
+        if (reqId === searchReqRef.current) {
+          setLoadingCards(false);
+        }
       }
     },
-    [chatId, blockedKey, debouncedQuery, selectedHashtags, aspectRatio, authorFilter, favoritesOnly, sort]
+    [
+      chatId,
+      blockedKey,
+      committedQuery,
+      includeKey,
+      excludeKey,
+      aspectRatio,
+      authorFilter,
+      favoritesOnly,
+      sort,
+      gridCols,
+    ]
   );
 
-  // Trigger fresh search whenever filters change
   useEffect(() => {
     if (chatId) {
       fetchCards(true);
-      api
-        .getTopTags(chatId, "hashtag", undefined, 25)
-        .then(setTopHashtags)
-        .catch(() => {});
     }
   }, [chatId, fetchCards]);
 
   const itemsCountRef = useRef(0);
   itemsCountRef.current = items.length;
 
-  // Listen to live Rust sync events without wiping user's scroll position mid-browse
+  // Live Rust sync progress listener
   useEffect(() => {
     let unlisten: (() => void) | null = null;
     api
@@ -343,24 +579,17 @@ export default function App() {
         const now = Date.now();
         if (progress.chat_id !== chatId) return;
 
-        // Immediately populate empty gallery as soon as first posts arrive, or refresh when sync finishes
         if (
           !progress.running ||
-          (itemsCountRef.current === 0 && progress.total_cached > 0 && now - lastSyncRefreshRef.current > 800)
+          (itemsCountRef.current === 0 &&
+            progress.total_cached > 0 &&
+            now - lastSyncRefreshRef.current > 900)
         ) {
           lastSyncRefreshRef.current = now;
           fetchCards(true);
-          api
-            .getTopTags(chatId, "hashtag", undefined, 25)
-            .then(setTopHashtags)
-            .catch(() => {});
-        } else if (now - lastSyncRefreshRef.current > 8000) {
-          // Quietly refresh tag counts every 8s without disturbing scroll position
-          lastSyncRefreshRef.current = now;
-          api
-            .getTopTags(chatId, "hashtag", undefined, 25)
-            .then(setTopHashtags)
-            .catch(() => {});
+          refreshCatalog(chatId);
+        } else if (now - lastCatalogRefreshRef.current > 12000) {
+          refreshCatalog(chatId);
         }
       })
       .then((u) => {
@@ -369,38 +598,7 @@ export default function App() {
     return () => {
       if (unlisten) unlisten();
     };
-  }, [chatId, fetchCards]);
-
-  const acReqRef = useRef(0);
-
-  // Instant in-memory tag autocomplete based on last word in search bar
-  useEffect(() => {
-    if (!chatId || !showSuggestions) {
-      setSuggestions([]);
-      return;
-    }
-    const parts = searchText.split(/\s+/);
-    const last = (parts[parts.length - 1] ?? "").replace(/^-/, "");
-    const isHash = last.startsWith("#");
-    const prefix = last.replace(/^#/, "");
-    if ((!isHash && prefix.length < 2) || (isHash && prefix.length < 1)) {
-      setSuggestions([]);
-      return;
-    }
-    const kind = isHash ? "hashtag" : "all";
-    const reqId = ++acReqRef.current;
-    const timer = setTimeout(() => {
-      api
-        .getTopTags(chatId, kind, prefix, 12)
-        .then((res) => {
-          if (acReqRef.current === reqId) {
-            setSuggestions(res);
-          }
-        })
-        .catch(() => {});
-    }, 30);
-    return () => clearTimeout(timer);
-  }, [chatId, searchText, showSuggestions]);
+  }, [chatId, fetchCards, refreshCatalog]);
 
   // Infinite scroll sentinel
   useEffect(() => {
@@ -408,33 +606,70 @@ export default function App() {
     if (!el || !hasMore || loadingCards) return;
     const obs = new IntersectionObserver(
       (entries) => {
-        if (entries[0].isIntersecting) {
-          fetchCards(false);
-        }
+        if (entries[0].isIntersecting) fetchCards(false);
       },
-      { rootMargin: "500px" }
+      { rootMargin: "550px" }
     );
     obs.observe(el);
     return () => obs.disconnect();
   }, [hasMore, loadingCards, fetchCards]);
 
-  const applySuggestion = (s: TagStat) => {
-    const parts = searchText.split(/\s+/);
-    const last = parts[parts.length - 1] ?? "";
-    const neg = last.startsWith("-") ? "-" : "";
-    let replacement: string;
-    if (s.kind === "hashtag") {
-      replacement = `${neg}#${s.tag}`;
-    } else if (s.kind === "author") {
-      replacement = `author:${s.tag}`;
-    } else {
-      replacement = s.tag.includes(" ") ? `${neg}"${s.tag}"` : `${neg}${s.tag}`;
+  const stripLastTypingToken = (text: string): string => {
+    const parts = text.split(/\s+/);
+    parts.pop();
+    return parts.join(" ").trim();
+  };
+
+  const addIncludeTag = useCallback((tag: string, kind: string) => {
+    if (kind === "author") {
+      setAuthorFilter(tag);
+      return;
     }
-    parts[parts.length - 1] = replacement;
-    const nextText = parts.join(" ") + " ";
-    setSearchText(nextText);
-    setDebouncedQuery(nextText);
+    if (kind === "ratio") {
+      setAspectRatio((cur) => (cur === tag ? "" : tag));
+      return;
+    }
+    const clean = tag.trim().replace(/^#/, "").toLowerCase();
+    if (!clean) return;
+    setExcludeTags((prev) => prev.filter((t) => t !== clean));
+    setIncludeTags((prev) => (prev.includes(clean) ? prev : [...prev, clean]));
+  }, []);
+
+  const addExcludeTag = useCallback((tag: string, kind: string) => {
+    if (kind === "author" || kind === "ratio") return;
+    const clean = tag.trim().replace(/^#/, "").toLowerCase();
+    if (!clean) return;
+    setIncludeTags((prev) => prev.filter((t) => t !== clean));
+    setExcludeTags((prev) => (prev.includes(clean) ? prev : [...prev, clean]));
+  }, []);
+
+  const applySuggestion = (s: TagStat, forceExclude: boolean) => {
+    const exclude = forceExclude || activeToken.isNeg;
+    if (exclude) {
+      addExcludeTag(s.tag, s.kind);
+    } else {
+      addIncludeTag(s.tag, s.kind);
+    }
+    const remaining = stripLastTypingToken(searchText);
+    setSearchText(remaining);
+    setCommittedQuery(remaining);
+    setRemoteSuggestions([]);
     setShowSuggestions(false);
+  };
+
+  const commitFreeText = () => {
+    setCommittedQuery(searchText.trim());
+    setShowSuggestions(false);
+  };
+
+  const resetAllFilters = () => {
+    setSearchText("");
+    setCommittedQuery("");
+    setIncludeTags([]);
+    setExcludeTags([]);
+    setAspectRatio("");
+    setAuthorFilter("");
+    setFavoritesOnly(false);
   };
 
   const handleSelectChannel = async (chat: SelectedChat) => {
@@ -445,10 +680,8 @@ export default function App() {
     if (window.location.hash === "#channels") {
       window.history.replaceState(null, "", window.location.pathname);
     }
-    setSelectedHashtags([]);
-    setAspectRatio("");
-    setAuthorFilter("");
-    setSearchText("");
+    resetAllFilters();
+    setCatalogTags([]);
     api.startSync(true).catch(() => {});
     showToast(`Підключено: ${chat.title}`);
   };
@@ -466,14 +699,6 @@ export default function App() {
     }
   };
 
-  const addSearchToken = (token: string) => {
-    setSearchText((prev) => {
-      const trimmed = prev.trim();
-      if (trimmed.includes(token)) return trimmed;
-      return trimmed ? `${trimmed} ${token}` : token;
-    });
-  };
-
   const handleBlockTag = async (tag: string) => {
     try {
       const updated = await api.blockTag(tag);
@@ -482,12 +707,6 @@ export default function App() {
     } catch (err) {
       showToast(String(err));
     }
-  };
-
-  const toggleHashtag = (tag: string) => {
-    setSelectedHashtags((prev) =>
-      prev.includes(tag) ? prev.filter((t) => t !== tag) : [...prev, tag]
-    );
   };
 
   if (booting || !config || !auth) {
@@ -527,9 +746,19 @@ export default function App() {
     );
   }
 
+  const hasActiveFilters =
+    includeTags.length > 0 ||
+    excludeTags.length > 0 ||
+    Boolean(aspectRatio) ||
+    Boolean(authorFilter) ||
+    Boolean(committedQuery) ||
+    favoritesOnly;
+
+  const extraFilterCount = (aspectRatio ? 1 : 0) + (authorFilter ? 1 : 0);
+
   return (
     <div className="app-shell">
-      {/* Sticky Header */}
+      {/* Sleek Glass Header */}
       <header className="topbar">
         <div className="topbar-row">
           <button
@@ -537,150 +766,235 @@ export default function App() {
             onClick={openChannelPicker}
             title="Змінити канал"
           >
-            <Hash size={15} color="#a78bfa" style={{ flexShrink: 0 }} />
-            <span className="brand-title">{config.selected_chat.title}</span>
+            <span className="brand-avatar">
+              <Hash size={14} color="#ede9fe" />
+              <span className={`sync-dot ${sync.running ? "active" : ""}`} />
+            </span>
+            <span className="brand-meta">
+              <span className="brand-title">{config.selected_chat.title}</span>
+              <span className="brand-sub">
+                {sync.running
+                  ? "Синхронізація..."
+                  : `${sync.total_cached.toLocaleString()} артів`}
+              </span>
+            </span>
           </button>
 
           <div className="topbar-actions">
+            <select
+              className="chip-select"
+              value={sort}
+              onChange={(e) => setSort(e.target.value as typeof sort)}
+              aria-label="Сортування"
+            >
+              <option value="newest">Нові</option>
+              <option value="popular">Топ 🔥</option>
+              <option value="oldest">Старі</option>
+              <option value="random">Рандом</option>
+            </select>
+
+            <button
+              className="icon-btn"
+              onClick={cycleGridCols}
+              title={`Сітка: ${gridCols} кол.`}
+              aria-label="Змінити сітку"
+            >
+              {gridCols === 2 ? (
+                <Grid2x2 size={16} />
+              ) : gridCols === 3 ? (
+                <Grid3x3 size={16} />
+              ) : (
+                <Rows2 size={16} />
+              )}
+            </button>
+
             <button
               className={`icon-btn ${sync.running ? "active" : ""}`}
               onClick={() => (sync.running ? api.stopSync() : api.startSync(true))}
               title={sync.running ? "Пауза синхронізації" : "Синхронізувати"}
+              aria-label="Синхронізація"
             >
-              {sync.running ? (
-                <Pause size={16} />
-              ) : (
-                <RefreshCw size={16} />
-              )}
+              {sync.running ? <Pause size={15} /> : <RefreshCw size={15} />}
             </button>
+          </div>
+        </div>
+
+        {/* Search Bar + Rich Autocomplete */}
+        <div className="search-wrap">
+          <div className="search-row">
+            <div className="search-box">
+              <Search size={16} color="var(--text-dim)" />
+              <input
+                className="search-input"
+                placeholder="Тег, #модель, -виключити, автор..."
+                value={searchText}
+                onFocus={() => setShowSuggestions(true)}
+                onBlur={() => setTimeout(() => setShowSuggestions(false), 180)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") {
+                    commitFreeText();
+                  }
+                }}
+                onChange={(e) => {
+                  setSearchText(e.target.value);
+                  setShowSuggestions(true);
+                }}
+              />
+              {searchText && (
+                <button
+                  className="clear-inline-btn"
+                  onClick={() => {
+                    setSearchText("");
+                    setCommittedQuery("");
+                  }}
+                  aria-label="Очистити"
+                >
+                  <X size={14} />
+                </button>
+              )}
+            </div>
+
             <button
-              className={`icon-btn ${showExtraFilters ? "active" : ""}`}
+              className={`icon-btn ${showExtraFilters || extraFilterCount > 0 ? "active" : ""}`}
+              style={{ height: 43, width: 43, borderRadius: 13 }}
               onClick={() => setShowExtraFilters((v) => !v)}
-              title="Фільтри"
+              title="Фільтри форматів"
+              aria-label="Фільтри"
             >
               <SlidersHorizontal size={16} />
-            </button>
-            <button
-              className="icon-btn"
-              onClick={openSettings}
-              title="Налаштування"
-            >
-              <Settings size={17} />
+              {extraFilterCount > 0 && (
+                <span className="icon-badge-dot">{extraFilterCount}</span>
+              )}
             </button>
           </div>
+
+          {showSuggestions &&
+            (suggestions.length > 0 || searchText.trim().length > 0) && (
+              <div className="autocomplete-menu">
+                {suggestions.map((s) => (
+                  <div key={`${s.kind}-${s.tag}`} className="autocomplete-row">
+                    <button
+                      className="autocomplete-main"
+                      onMouseDown={(e) => {
+                        e.preventDefault();
+                        applySuggestion(s, false);
+                      }}
+                    >
+                      <span className={`kind-badge kind-${s.kind}`}>
+                        {kindBadgeLabel(s.kind)}
+                      </span>
+                      <span className="autocomplete-label">
+                        {renderHighlightedTag(s.tag, s.kind, activeToken.clean)}
+                      </span>
+                      <span className="autocomplete-count">
+                        {s.count.toLocaleString()}
+                      </span>
+                    </button>
+                    {s.kind !== "author" && s.kind !== "ratio" && (
+                      <button
+                        className="ac-exclude-btn"
+                        title="Виключити цей тег"
+                        onMouseDown={(e) => {
+                          e.preventDefault();
+                          applySuggestion(s, true);
+                        }}
+                      >
+                        <Minus size={15} />
+                      </button>
+                    )}
+                  </div>
+                ))}
+
+                {searchText.trim().length > 0 && (
+                  <button
+                    className="ac-free-search"
+                    onMouseDown={(e) => {
+                      e.preventDefault();
+                      commitFreeText();
+                    }}
+                  >
+                    <Search size={14} />
+                    <span>Шукати текст: «{searchText.trim()}»</span>
+                  </button>
+                )}
+              </div>
+            )}
         </div>
 
-        {/* Search Input with Autocomplete */}
-        <div className="search-wrap">
-          <div className="search-box">
-            <Search size={16} color="var(--text-dim)" />
-            <input
-              className="search-input"
-              placeholder="Пошук тегів: 1girl #nekoxl -nsfw author:Leaf..."
-              value={searchText}
-              onFocus={() => setShowSuggestions(true)}
-              onBlur={() => setTimeout(() => setShowSuggestions(false), 180)}
-              onKeyDown={(e) => {
-                if (e.key === "Enter") {
-                  setDebouncedQuery(searchText);
-                  setShowSuggestions(false);
-                }
-              }}
-              onChange={(e) => setSearchText(e.target.value)}
-            />
-            {searchText && (
+        {/* Active Filter Pills Bar */}
+        {hasActiveFilters && (
+          <div className="active-pills-bar">
+            {committedQuery && (
               <button
-                onClick={() => setSearchText("")}
-                style={{ padding: 4, color: "var(--text-muted)" }}
-                aria-label="Очистити"
+                className="filter-pill text-pill"
+                onClick={() => {
+                  setCommittedQuery("");
+                  setSearchText("");
+                }}
               >
-                <X size={16} />
+                «{committedQuery}» <X size={12} />
               </button>
             )}
-          </div>
-
-          {showSuggestions && suggestions.length > 0 && (
-            <div className="autocomplete-menu">
-              {suggestions.map((s) => (
+            {authorFilter && (
+              <button
+                className="filter-pill author-pill"
+                onClick={() => setAuthorFilter("")}
+              >
+                🎨 {authorFilter} <X size={12} />
+              </button>
+            )}
+            {aspectRatio && (
+              <button
+                className="filter-pill ratio-pill"
+                onClick={() => setAspectRatio("")}
+              >
+                📐 {aspectRatio} <X size={12} />
+              </button>
+            )}
+            {includeTags.map((tag) => {
+              const isHash = tagKindsMap.get(tag) === "hashtag";
+              return (
                 <button
-                  key={`${s.kind}-${s.tag}`}
-                  className="autocomplete-item"
-                  onMouseDown={(e) => {
-                    e.preventDefault();
-                    applySuggestion(s);
-                  }}
+                  key={`inc-${tag}`}
+                  className={`filter-pill ${
+                    isHash ? "include-hashtag" : "include-tag"
+                  }`}
+                  onClick={() =>
+                    setIncludeTags((prev) => prev.filter((t) => t !== tag))
+                  }
                 >
-                  <span style={{ display: "inline-flex", alignItems: "center" }}>
-                    <span className="autocomplete-kind">{s.kind}</span>
-                    <span>
-                      {s.kind === "hashtag" ? `#${s.tag}` : s.tag}
-                    </span>
-                  </span>
-                  <span className="autocomplete-count">{s.count.toLocaleString()}</span>
+                  {isHash ? `#${tag}` : `+ ${tag}`} <X size={12} />
                 </button>
-              ))}
-            </div>
-          )}
-        </div>
-
-        {/* Quick Filter Chips Strip */}
-        <div className="chips-strip">
-          <select
-            className="chip-select"
-            value={sort}
-            onChange={(e) => setSort(e.target.value as typeof sort)}
-          >
-            <option value="newest">Нові</option>
-            <option value="popular">Популярні 🔥</option>
-            <option value="oldest">Старі</option>
-            <option value="random">Рандом 🎲</option>
-          </select>
-
-          <button
-            className={`chip fav ${favoritesOnly ? "active" : ""}`}
-            onClick={() => setFavoritesOnly((v) => !v)}
-          >
-            <Heart size={13} fill={favoritesOnly ? "#ec4899" : "none"} />
-            Обране
-          </button>
-
-          {config.blocklist_enabled && config.blocked_tags?.length > 0 && (
-            <button
-              className="chip"
-              style={{
-                background: "rgba(239,68,68,0.14)",
-                borderColor: "rgba(239,68,68,0.38)",
-                color: "#fca5a5",
-              }}
-              onClick={openSettings}
-              title="Заблоковані теги"
-            >
-              <Ban size={12} />
-              {config.blocked_tags.length}
+              );
+            })}
+            {excludeTags.map((tag) => (
+              <button
+                key={`exc-${tag}`}
+                className="filter-pill exclude-tag"
+                onClick={() =>
+                  setExcludeTags((prev) => prev.filter((t) => t !== tag))
+                }
+              >
+                − {tag} <X size={12} />
+              </button>
+            ))}
+            <button className="filter-pill reset-pill" onClick={resetAllFilters}>
+              Скинути
             </button>
-          )}
+          </div>
+        )}
 
-          {authorFilter && (
-            <button className="chip active" onClick={() => setAuthorFilter("")}>
-              🎨 {authorFilter} <X size={12} />
-            </button>
-          )}
-
-          {topHashtags.slice(0, 14).map((t) => (
-            <button
-              key={t.tag}
-              className={`chip ${selectedHashtags.includes(t.tag) ? "active" : ""}`}
-              onClick={() => toggleHashtag(t.tag)}
-            >
-              #{t.tag}
-              <span style={{ opacity: 0.55, fontSize: 11 }}>{t.count}</span>
-            </button>
-          ))}
-        </div>
-
+        {/* Quick Model Hashtags + Collapsible Ratios */}
         {showExtraFilters && (
-          <div className="chips-strip" style={{ paddingTop: 4 }}>
-            <span style={{ fontSize: 11.5, color: "var(--text-dim)", flexShrink: 0 }}>
+          <div className="chips-strip">
+            <span
+              style={{
+                fontSize: 11,
+                color: "var(--text-dim)",
+                flexShrink: 0,
+                paddingRight: 2,
+              }}
+            >
               Формат:
             </span>
             {RATIOS.map((r) => (
@@ -694,18 +1008,47 @@ export default function App() {
             ))}
           </div>
         )}
+
+        <div className="chips-strip">
+          {config.blocklist_enabled && config.blocked_tags?.length > 0 && (
+            <button
+              className="chip blocked-chip"
+              onClick={openSettings}
+              title="Заблоковані теги"
+            >
+              <Ban size={12} />
+              {config.blocked_tags.length}
+            </button>
+          )}
+          {topHashtags.slice(0, 12).map((t) => {
+            const active = includeTags.includes(t.tag);
+            return (
+              <button
+                key={t.tag}
+                className={`chip ${active ? "active" : ""}`}
+                onClick={() =>
+                  active
+                    ? setIncludeTags((prev) => prev.filter((x) => x !== t.tag))
+                    : addIncludeTag(t.tag, "hashtag")
+                }
+              >
+                #{t.tag}
+              </button>
+            );
+          })}
+        </div>
       </header>
 
-      {/* Auto-Update Available Banner */}
+      {/* Auto-Update Banner */}
       {availableUpdate && (
         <div className="status-banner update">
-          <CloudDownload size={16} color="#22c55e" style={{ flexShrink: 0 }} />
+          <CloudDownload size={16} color="#10b981" style={{ flexShrink: 0 }} />
           <span className="status-text">
             Доступна версія <b>v{availableUpdate.latest_version}</b>
           </span>
           <button
             className="pill-btn"
-            style={{ background: "#16a34a" }}
+            style={{ background: "#059669" }}
             onClick={openSettings}
           >
             Оновити
@@ -727,26 +1070,24 @@ export default function App() {
         </div>
       )}
 
-      {/* Results Count */}
+      {/* Results Meta */}
       <div className="results-meta">
         <span>
-          Знайдено: <b style={{ color: "var(--text)" }}>{total.toLocaleString()}</b>
-          {sync.total_cached > 0 && total !== sync.total_cached
+          {favoritesOnly ? "Обране: " : "Знайдено: "}
+          <b style={{ color: "var(--text)" }}>
+            {total.toLocaleString()}
+            {totalCapped ? "+" : ""}
+          </b>
+          {sync.total_cached > 0 && !totalCapped && total !== sync.total_cached
             ? ` із ${sync.total_cached.toLocaleString()}`
             : ""}
         </span>
-        {(selectedHashtags.length > 0 || aspectRatio || authorFilter || favoritesOnly || searchText) && (
+        {catalogTags.length > 0 && (
           <button
             style={{ color: "#c4b5fd", fontWeight: 600 }}
-            onClick={() => {
-              setSearchText("");
-              setSelectedHashtags([]);
-              setAspectRatio("");
-              setAuthorFilter("");
-              setFavoritesOnly(false);
-            }}
+            onClick={openTagsExplorer}
           >
-            Скинути фільтри
+            Усі теги ({catalogTags.length.toLocaleString()}) →
           </button>
         )}
       </div>
@@ -754,11 +1095,13 @@ export default function App() {
       {/* Card Grid */}
       {items.length === 0 && !loadingCards ? (
         <div className="empty-state">
-          <Search size={34} color="var(--text-dim)" />
-          <div>
+          <Search size={36} color="var(--text-dim)" />
+          <div style={{ maxWidth: 280 }}>
             {sync.total_cached === 0
               ? "Повідомлень ще немає в кеші. Натисніть синхронізацію!"
-              : "Нічого не знайдено за цим запитом."}
+              : favoritesOnly
+              ? "В обраному поки немає артів. Тисніть ❤️ на картках!"
+              : "Нічого не знайдено за цими фільтрами."}
           </div>
           {sync.total_cached === 0 && !sync.running && (
             <button
@@ -769,13 +1112,23 @@ export default function App() {
               Почати синхронізацію
             </button>
           )}
+          {hasActiveFilters && sync.total_cached > 0 && (
+            <button
+              className="secondary-btn"
+              style={{ width: "auto", padding: "0 20px" }}
+              onClick={resetAllFilters}
+            >
+              Скинути фільтри
+            </button>
+          )}
         </div>
       ) : (
-        <main className="card-grid">
+        <main className={`card-grid cols-${gridCols}`}>
           {items.map((item, idx) => (
             <ArtCard
               key={`${item.chat_id}-${item.msg_id}`}
               item={item}
+              gridCols={gridCols}
               onOpen={() => openDetail(idx)}
               onToggleFavorite={(e) => {
                 e.stopPropagation();
@@ -787,9 +1140,105 @@ export default function App() {
       )}
 
       {/* Infinite scroll sentinel */}
-      <div ref={loadMoreRef} style={{ height: 40, display: "flex", justifyContent: "center", alignItems: "center" }}>
+      <div
+        ref={loadMoreRef}
+        style={{ height: 42, display: "flex", justifyContent: "center", alignItems: "center" }}
+      >
         {loadingCards && <Loader2 size={22} className="spin" color="var(--accent)" />}
       </div>
+
+      {/* Ergonomic Bottom Navigation Bar */}
+      <nav className="bottom-nav" aria-label="Навігація">
+        <button
+          className={`nav-item ${!favoritesOnly && !showTagsExplorer && !showSettings ? "active" : ""}`}
+          onClick={() => {
+            setFavoritesOnly(false);
+            if (showTagsExplorer || showSettings) {
+              closeOverlayViaBack(() => {
+                setShowTagsExplorer(false);
+                setShowSettings(false);
+              });
+            }
+          }}
+        >
+          <span className="nav-icon-wrap">
+            <LayoutGrid size={19} />
+          </span>
+          <span>Галерея</span>
+        </button>
+
+        <button
+          className={`nav-item ${showTagsExplorer ? "active" : ""}`}
+          onClick={openTagsExplorer}
+        >
+          <span className="nav-icon-wrap">
+            <Compass size={19} />
+            {includeTags.length + excludeTags.length > 0 && (
+              <span className="nav-count-badge">
+                {includeTags.length + excludeTags.length}
+              </span>
+            )}
+          </span>
+          <span>Теги</span>
+        </button>
+
+        <button
+          className={`nav-item fav ${favoritesOnly && !showTagsExplorer && !showSettings ? "active" : ""}`}
+          onClick={() => {
+            setFavoritesOnly((v) => !v);
+            if (showTagsExplorer || showSettings) {
+              closeOverlayViaBack(() => {
+                setShowTagsExplorer(false);
+                setShowSettings(false);
+              });
+            }
+          }}
+        >
+          <span className="nav-icon-wrap">
+            <Heart
+              size={19}
+              fill={favoritesOnly ? "#f43f5e" : "none"}
+            />
+          </span>
+          <span>Обране</span>
+        </button>
+
+        <button
+          className={`nav-item ${showSettings ? "active" : ""}`}
+          onClick={openSettings}
+        >
+          <span className="nav-icon-wrap">
+            <Settings size={19} />
+            {(availableUpdate || sync.running) && (
+              <span className={`nav-dot ${sync.running && !availableUpdate ? "syncing" : ""}`} />
+            )}
+          </span>
+          <span>Меню</span>
+        </button>
+      </nav>
+
+      {/* Tags & Authors Explorer Sheet */}
+      {showTagsExplorer && (
+        <TagsExplorerSheet
+          chatId={chatId!}
+          catalogTags={catalogTags}
+          includeTags={includeTags}
+          excludeTags={excludeTags}
+          blockedTags={config.blocked_tags ?? []}
+          activeAuthor={authorFilter}
+          activeRatio={aspectRatio}
+          onIncludeTag={addIncludeTag}
+          onExcludeTag={addExcludeTag}
+          onRemoveIncludeTag={(tag) =>
+            setIncludeTags((prev) => prev.filter((t) => t !== tag))
+          }
+          onRemoveExcludeTag={(tag) =>
+            setExcludeTags((prev) => prev.filter((t) => t !== tag))
+          }
+          onBlockTag={handleBlockTag}
+          onClose={() => closeOverlayViaBack(() => setShowTagsExplorer(false))}
+        />
+      )}
 
       {/* Fullscreen Card Detail */}
       {detailIndex !== null && (
@@ -804,7 +1253,8 @@ export default function App() {
             }
           }}
           onToggleFavorite={handleToggleFavorite}
-          onAddFilterToken={addSearchToken}
+          onIncludeTag={addIncludeTag}
+          onExcludeTag={addExcludeTag}
           onBlockTag={handleBlockTag}
           onFilterAuthor={(a) => setAuthorFilter(a)}
           onToast={showToast}
@@ -817,6 +1267,7 @@ export default function App() {
           config={config}
           auth={auth}
           sync={sync}
+          catalogTags={catalogTags}
           onConfigChange={setConfig}
           onChangeChannel={() => {
             setShowSettings(false);

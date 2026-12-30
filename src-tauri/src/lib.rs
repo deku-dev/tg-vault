@@ -546,7 +546,9 @@ pub fn run() {
             let _ = std::fs::create_dir_all(&data_dir);
             let _ = std::fs::create_dir_all(&cache_dir);
 
-            let config = Arc::new(RwLock::new(AppConfig::load(&data_dir)));
+            let loaded_cfg = AppConfig::load(&data_dir);
+            let initial_chat_id = loaded_cfg.selected_chat.as_ref().map(|c| c.id);
+            let config = Arc::new(RwLock::new(loaded_cfg));
             let db_path = data_dir.join("vault.sqlite3");
             let db = Arc::new(Database::open(&db_path)?);
             let cache = Arc::new(ImageCache::new(cache_dir.join("images"), Arc::clone(&db)));
@@ -559,7 +561,7 @@ pub fn run() {
 
             let db_for_idx = Arc::clone(&db);
             tauri::async_runtime::spawn_blocking(move || {
-                db_for_idx.ensure_background_indexes();
+                db_for_idx.ensure_background_indexes_and_warm(initial_chat_id);
             });
 
             app.manage(AppState {

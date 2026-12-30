@@ -9,6 +9,7 @@ import {
   Flame,
   Heart,
   MessageCircle,
+  Minus,
   Palette,
   X,
   ZoomIn,
@@ -23,7 +24,8 @@ interface Props {
   onClose: () => void;
   onNavigate: (newIndex: number) => void;
   onToggleFavorite: (item: CardItem) => void;
-  onAddFilterToken: (token: string) => void;
+  onIncludeTag: (tag: string, kind: string) => void;
+  onExcludeTag: (tag: string, kind: string) => void;
   onBlockTag: (tag: string) => void;
   onFilterAuthor: (author: string) => void;
   onToast: (msg: string) => void;
@@ -35,7 +37,8 @@ export const CardDetailModal: React.FC<Props> = ({
   onClose,
   onNavigate,
   onToggleFavorite,
-  onAddFilterToken,
+  onIncludeTag,
+  onExcludeTag,
   onBlockTag,
   onFilterAuthor,
   onToast,
@@ -98,14 +101,18 @@ export const CardDetailModal: React.FC<Props> = ({
   };
 
   return (
-    <div className="modal-backdrop">
+    <div className="modal-backdrop sheet-enter">
       <div className="detail-topbar">
         <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0 }}>
-          <span style={{ fontWeight: 700, fontSize: 14 }}>#{item.msg_id}</span>
-          <span style={{ fontSize: 12, color: "var(--text-muted)" }}>
-            {formatDate(item.date)}
+          <span style={{ fontWeight: 700, fontSize: 13.5 }}>
+            {index + 1} / {items.length}
           </span>
-          {item.aspect_ratio && <span className="ratio-badge">{item.aspect_ratio}</span>}
+          <span className={`ratio-badge ${fullLoaded ? "hd" : ""}`}>
+            {fullLoaded ? "HD ✓" : "SD"}
+          </span>
+          {item.aspect_ratio && (
+            <span className="ratio-badge">{item.aspect_ratio}</span>
+          )}
         </div>
         <div style={{ display: "flex", gap: 6 }}>
           <button
@@ -145,14 +152,14 @@ export const CardDetailModal: React.FC<Props> = ({
             }}
             alt=""
             className="detail-image"
-            style={{ position: "absolute", opacity: 0.85 }}
+            style={{ position: "absolute", opacity: 0.9 }}
           />
         )}
         <img
           src={fullUrl}
           alt=""
           className="detail-image"
-          style={{ opacity: fullLoaded ? 1 : 0, transition: "opacity 0.2s" }}
+          style={{ opacity: fullLoaded ? 1 : 0, transition: "opacity 0.22s ease" }}
           onLoad={() => setFullLoaded(true)}
         />
 
@@ -191,20 +198,20 @@ export const CardDetailModal: React.FC<Props> = ({
           >
             <Heart
               size={18}
-              fill={item.is_favorite ? "#ec4899" : "none"}
-              color={item.is_favorite ? "#ec4899" : "currentColor"}
+              fill={item.is_favorite ? "#f43f5e" : "none"}
+              color={item.is_favorite ? "#f43f5e" : "currentColor"}
             />
-            <span>{item.is_favorite ? "В обраному" : "Обране"}</span>
+            <span>{item.is_favorite ? "Збережено" : "Обране"}</span>
           </button>
 
           <button className="action-tile" onClick={copyPrompt}>
             <Copy size={18} />
-            <span>Промпт</span>
+            <span>Копіювати</span>
           </button>
 
           <button className="action-tile" onClick={handleSave} disabled={saving}>
             <Download size={18} />
-            <span>{saving ? "..." : "Зберегти"}</span>
+            <span>{saving ? "..." : "У галерею"}</span>
           </button>
 
           <button
@@ -218,7 +225,7 @@ export const CardDetailModal: React.FC<Props> = ({
           </button>
         </div>
 
-        {/* Author & Stats */}
+        {/* Author & Meta */}
         <div
           style={{
             display: "flex",
@@ -230,31 +237,50 @@ export const CardDetailModal: React.FC<Props> = ({
         >
           {item.author ? (
             <button
-              className="chip active"
+              className="filter-pill author-pill"
               onClick={() => {
                 onFilterAuthor(item.author!);
                 onClose();
               }}
             >
-              <Palette size={14} />
-              <span>От {item.author}</span>
+              <Palette size={13} />
+              <span>{item.author}</span>
               {item.author_tag && (
-                <span style={{ opacity: 0.7 }}>#{item.author_tag}</span>
+                <span style={{ opacity: 0.72 }}>#{item.author_tag}</span>
               )}
             </button>
           ) : (
-            <span style={{ fontSize: 12, color: "var(--text-dim)" }}>Автор не вказаний</span>
+            <span style={{ fontSize: 12, color: "var(--text-dim)" }}>
+              Пост #{item.msg_id}
+            </span>
           )}
 
-          <div style={{ display: "flex", gap: 12, fontSize: 12.5, color: "var(--text-muted)" }}>
-            <span style={{ display: "inline-flex", alignItems: "center", gap: 4, color: "#fbbf24" }}>
+          <div
+            style={{
+              display: "flex",
+              alignItems: "center",
+              gap: 11,
+              fontSize: 12,
+              color: "var(--text-muted)",
+            }}
+          >
+            <span
+              style={{
+                display: "inline-flex",
+                alignItems: "center",
+                gap: 4,
+                color: "#fcd34d",
+                fontWeight: 600,
+              }}
+            >
               <Flame size={14} /> {item.reactions_count}
             </span>
             <span style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
-              <MessageCircle size={14} /> {item.replies_count}
+              <MessageCircle size={13} /> {item.replies_count}
             </span>
+            <span>{formatDate(item.date)}</span>
             {item.photo_width && item.photo_height && (
-              <span>
+              <span style={{ color: "var(--text-dim)" }}>
                 {item.photo_width}×{item.photo_height}
               </span>
             )}
@@ -264,13 +290,13 @@ export const CardDetailModal: React.FC<Props> = ({
         {/* Hashtags */}
         {item.hashtags.length > 0 && (
           <div>
-            <div className="field-label">Хештеги (тап — пошук, 🚫 — заблокувати назавжди)</div>
+            <div className="field-label">Хештеги / Моделі</div>
             <div className="tags-cloud">
               {item.hashtags.map((h) => (
-                <div key={h} className="prompt-chip" style={{ borderColor: "var(--border-active)", background: "var(--accent-soft)" }}>
+                <div key={h} className="prompt-chip hash">
                   <button
                     onClick={() => {
-                      onAddFilterToken(`#${h}`);
+                      onIncludeTag(h, "hashtag");
                       onClose();
                     }}
                   >
@@ -278,11 +304,21 @@ export const CardDetailModal: React.FC<Props> = ({
                   </button>
                   <button
                     className="prompt-chip-neg"
-                    title="Заблокувати тег назавжди"
+                    title="Виключити з пошуку"
+                    onClick={() => {
+                      onExcludeTag(h, "hashtag");
+                      onClose();
+                    }}
+                  >
+                    <Minus size={12} />
+                  </button>
+                  <button
+                    className="prompt-chip-neg"
+                    title="Заблокувати назавжди"
                     style={{ color: "#fca5a5" }}
                     onClick={() => onBlockTag(h)}
                   >
-                    <Ban size={12} />
+                    <Ban size={11} />
                   </button>
                 </div>
               ))}
@@ -293,7 +329,14 @@ export const CardDetailModal: React.FC<Props> = ({
         {/* Raw Prompt */}
         {item.prompt_raw && (
           <div>
-            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 6 }}>
+            <div
+              style={{
+                display: "flex",
+                justifyContent: "space-between",
+                alignItems: "center",
+                marginBottom: 6,
+              }}
+            >
               <span className="field-label" style={{ margin: 0 }}>
                 Промпт
               </span>
@@ -312,15 +355,14 @@ export const CardDetailModal: React.FC<Props> = ({
         {item.prompt_tags.length > 0 && (
           <div>
             <div className="field-label">
-              Теги промпту ({item.prompt_tags.length}) — тап: пошук • «−»: прибрати • 🚫: заблокувати
+              Теги промпту ({item.prompt_tags.length}) • тап: +фільтр • −: виключити • 🚫: блок
             </div>
             <div className="tags-cloud">
               {item.prompt_tags.map((tag) => (
                 <div key={tag} className="prompt-chip">
                   <button
                     onClick={() => {
-                      const token = tag.includes(" ") ? `"${tag}"` : tag;
-                      onAddFilterToken(token);
+                      onIncludeTag(tag, "prompt");
                       onClose();
                     }}
                   >
@@ -330,16 +372,15 @@ export const CardDetailModal: React.FC<Props> = ({
                     className="prompt-chip-neg"
                     title="Виключити з пошуку"
                     onClick={() => {
-                      const clean = tag.split(" ")[0];
-                      onAddFilterToken(`-${clean}`);
+                      onExcludeTag(tag, "prompt");
                       onClose();
                     }}
                   >
-                    −
+                    <Minus size={12} />
                   </button>
                   <button
                     className="prompt-chip-neg"
-                    title="Заблокувати тег назавжди"
+                    title="Заблокувати назавжди"
                     style={{ color: "#fca5a5" }}
                     onClick={() => onBlockTag(tag)}
                   >

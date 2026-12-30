@@ -76,6 +76,8 @@ export interface SearchQuery {
   chat_id: number;
   query?: string;
   hashtags?: string[];
+  include_tags?: string[];
+  exclude_tags?: string[];
   blocked_tags?: string[];
   aspect_ratio?: string;
   author?: string;
@@ -88,6 +90,7 @@ export interface SearchQuery {
 export interface SearchResponse {
   items: CardItem[];
   total: number;
+  total_capped: boolean;
   has_more: boolean;
 }
 

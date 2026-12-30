@@ -15,6 +15,7 @@ import {
   X,
 } from "lucide-react";
 import { api, formatBytes } from "../api";
+import { matchTagsLocal } from "./TagsExplorerSheet";
 import type {
   AppConfig,
   AuthStatus,
@@ -29,6 +30,7 @@ interface Props {
   config: AppConfig;
   auth: AuthStatus;
   sync: SyncProgress;
+  catalogTags: TagStat[];
   onConfigChange: (cfg: AppConfig) => void;
   onChangeChannel: () => void;
   onLogout: () => void;
@@ -42,6 +44,7 @@ export const SettingsModal: React.FC<Props> = ({
   config,
   auth,
   sync,
+  catalogTags,
   onConfigChange,
   onChangeChannel,
   onLogout,
@@ -55,23 +58,44 @@ export const SettingsModal: React.FC<Props> = ({
   const [downloadingApk, setDownloadingApk] = useState(false);
   const [dlProgress, setDlProgress] = useState<DownloadProgress | null>(null);
   const [blockInput, setBlockInput] = useState("");
-  const [blockSuggestions, setBlockSuggestions] = useState<TagStat[]>([]);
+  const [remoteBlockSuggestions, setRemoteBlockSuggestions] = useState<TagStat[]>([]);
+
+  const localBlockSuggestions = React.useMemo(() => {
+    const prefix = blockInput.trim().replace(/^[@#]+/, "");
+    if (prefix.length < 2) return [];
+    const blockedSet = new Set(config.blocked_tags ?? []);
+    return matchTagsLocal(catalogTags, prefix, "all", 8, blockedSet);
+  }, [blockInput, catalogTags, config.blocked_tags]);
 
   useEffect(() => {
     const chatId = config.selected_chat?.id;
-    const prefix = blockInput.trim().replace(/^#/, "");
-    if (!chatId || prefix.length < 2) {
-      setBlockSuggestions([]);
+    const prefix = blockInput.trim().replace(/^[@#]+/, "");
+    if (!chatId || prefix.length < 2 || localBlockSuggestions.length >= 6) {
+      setRemoteBlockSuggestions([]);
       return;
     }
     const t = setTimeout(() => {
       api
         .getTopTags(chatId, "all", prefix, 8)
-        .then(setBlockSuggestions)
+        .then(setRemoteBlockSuggestions)
         .catch(() => {});
-    }, 40);
+    }, 30);
     return () => clearTimeout(t);
-  }, [blockInput, config.selected_chat?.id]);
+  }, [blockInput, config.selected_chat?.id, localBlockSuggestions.length]);
+
+  const blockSuggestions = React.useMemo(() => {
+    if (remoteBlockSuggestions.length === 0) return localBlockSuggestions;
+    const seen = new Set(localBlockSuggestions.map((s) => `${s.kind}:${s.tag}`));
+    const merged = [...localBlockSuggestions];
+    for (const r of remoteBlockSuggestions) {
+      const k = `${r.kind}:${r.tag}`;
+      if (!seen.has(k)) {
+        seen.add(k);
+        merged.push(r);
+      }
+    }
+    return merged.slice(0, 8);
+  }, [localBlockSuggestions, remoteBlockSuggestions]);
 
   const handleAddBlockedTags = async (raw: string) => {
     const parts = raw
@@ -85,7 +109,7 @@ export const SettingsModal: React.FC<Props> = ({
     }
     onConfigChange(latest);
     setBlockInput("");
-    setBlockSuggestions([]);
+    setRemoteBlockSuggestions([]);
     onToast(`Заблоковано: ${parts.join(", ")}`);
   };
 
@@ -269,20 +293,23 @@ export const SettingsModal: React.FC<Props> = ({
             {blockSuggestions.length > 0 && (
               <div className="autocomplete-menu">
                 {blockSuggestions.map((s) => (
-                  <button
-                    key={`${s.kind}-${s.tag}`}
-                    className="autocomplete-item"
-                    onMouseDown={(e) => {
-                      e.preventDefault();
-                      handleAddBlockedTags(s.tag);
-                    }}
-                  >
-                    <span>
-                      <span className="autocomplete-kind">{s.kind}</span>
-                      {s.tag}
-                    </span>
-                    <span className="autocomplete-count">{s.count.toLocaleString()}</span>
-                  </button>
+                  <div key={`${s.kind}-${s.tag}`} className="autocomplete-row">
+                    <button
+                      className="autocomplete-main"
+                      onMouseDown={(e) => {
+                        e.preventDefault();
+                        handleAddBlockedTags(s.tag);
+                      }}
+                    >
+                      <span className={`kind-badge kind-${s.kind}`}>
+                        {s.kind === "hashtag" ? "#" : s.kind === "author" ? "🎨" : "ТЕГ"}
+                      </span>
+                      <span className="autocomplete-label">{s.tag}</span>
+                      <span className="autocomplete-count">
+                        {s.count.toLocaleString()}
+                      </span>
+                    </button>
+                  </div>
                 ))}
               </div>
             )}
